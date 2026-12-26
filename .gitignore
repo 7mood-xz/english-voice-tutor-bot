@@ -4,6 +4,3 @@ session-log.md
 reports/
 __pycache__/
 *.pyc
-*.mp3
-*.ogg
-.venv/
