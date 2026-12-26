@@ -4,8 +4,8 @@ A personal AI English teacher that lives in Telegram. Send a voice note in Engli
 
 ## Features
 
-- **Voice conversation loop** — voice note → speech-to-text → AI tutor → spoken reply (English) + spoken correction explanation (Saudi Arabic)
-- **Structured corrections** — what you said / the correct version / why, in a fixed order, max 2 corrections per turn so you are never overwhelmed
+- **Voice conversation loop** — voice note → single Gemini call (transcribe + tutor) → text reply first, then spoken English reply; Arabic explanation as text by default
+- **Structured corrections** — what you said / the correct version / why, in a fixed order, one most-important correction per turn so you are never overwhelmed
 - **Error memory** — every correction is categorised (tense, articles, fillers, word order…) and persisted; the tutor focuses future corrections on your most repeated categories
 - **Daily vocabulary** — up to 5 new words per day drawn from your own errors and the day's topic, with Arabic meaning + example, and spaced review (`/review`)
 - **Level tracking** — baseline CEFR level with per-skill scores (grammar, vocabulary, pronunciation, fluency) updated by exponential moving average so one turn can't swing your level
@@ -21,14 +21,11 @@ A personal AI English teacher that lives in Telegram. Send a voice note in Engli
 Telegram voice note
       │
       ▼
-Groq Whisper (whisper-large-v3-turbo)   ← speech-to-text
-      │
-      ▼
-Groq LLM (openai/gpt-oss-120b)          ← tutor brain, strict JSON output
+Gemini (gemini-3.5-flash-lite)          ← transcription + tutor brain in one call, strict JSON output
       │   system prompt injects: level, today's axes/topic,
       │   repeated error categories, recent corrections, mode
       ▼
-Edge TTS (en-US-GuyNeural / ar-SA-HamedNeural)  ← spoken reply + Arabic explanation
+Edge TTS (en-US-BrianNeural)            ← spoken English reply, generated in parallel
       │
       ▼
 Telegram voice + structured text card
@@ -42,13 +39,13 @@ Telegram voice + structured text card
 ## Setup
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
-2. Get a free API key from [Groq](https://console.groq.com).
+2. Get a free API key from [Google AI Studio](https://aistudio.google.com/apikey).
 3. Clone and configure:
 
 ```bash
 git clone https://github.com/7mood-xz/english-voice-tutor-bot.git
 cd english-voice-tutor-bot
-cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN and GROQ_API_KEY
+cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN and GEMINI_API_KEY
 pip install -r requirements.txt
 python bot.py
 ```
@@ -62,12 +59,12 @@ On Windows, `run.bat` installs the dependency and starts the bot.
 | Variable | Default | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Bot token from BotFather (required) |
-| `GROQ_API_KEY` | — | Groq API key (required) |
-| `GROQ_MODEL` | `openai/gpt-oss-120b` | Tutor LLM |
-| `TTS_VOICE_EN` | `en-US-GuyNeural` | English voice |
+| `GEMINI_API_KEY` | — | Gemini API key (required) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Transcription + tutor model |
+| `TTS_VOICE_EN` | `en-US-BrianNeural` | English voice |
 | `TTS_VOICE_AR` | `ar-SA-HamedNeural` | Arabic explanation voice |
-| `TTS_ARABIC` | `1` | Speak the Arabic correction (`0` to disable) |
-| `TTS_RATE` | `-10%` | Speech rate (slightly slow = clearer for B1) |
+| `TTS_ARABIC` | `0` | Speak the Arabic correction (`1` to enable; off by default — Arabic voice quality) |
+| `TTS_RATE` | `-5%` | Speech rate (comfortable pace for B1) |
 
 ## Commands
 
@@ -96,9 +93,12 @@ Built iteratively from daily use — each version came from real feedback during
 - **v4** — Structured corrections in a fixed order (said → correct → reason → reply) after feedback that corrections felt jumbled; typed Arabic questions about word meaning/pronunciation.
 - **v5** — Error memory with categories, 5-words-a-day vocabulary with spaced review, CEFR level tracking per skill, daily core/secondary study axes with prepared topics, session timer + automatic report on `/end`, interview mode, and clearer configurable EN/AR voices.
 
+- **v6** — Switched from Groq to Gemini after Groq returned 403 from the VPS IP; Gemini handles both transcription and tutoring. Note: Gemini 2.5 models are closed to new users — use `gemini-3.5-flash-lite`.
+- **v7** — Speed and comfort: text reply sent first (no waiting for TTS), parallel voice generation, single Gemini call for voice turns, minimal thinking, retry on 429/5xx, natural Brian voice, Arabic correction written in Arabic script only and shown as text (Arabic TTS off by default), no session timer in replies, warmer private-teacher prompt (one correction, short reply, one easy question). Deployed 24/7 on a Hetzner VPS behind systemd.
+
 ## Roadmap
 
-- [ ] Deploy on a small VPS (24/7, no laptop needed) with systemd/Docker
+- [x] Deploy on a small VPS (24/7, no laptop needed) with systemd
 - [ ] Weekly progress summary chart from session reports
 - [ ] Pronunciation scoring against reference audio
 - [ ] Multi-learner support (per-chat state) for language institutes

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v5 — standalone Telegram bot.
-Flow: voice -> Groq Whisper -> Groq LLM tutor -> Edge TTS -> Telegram.
+Mohamed's English voice tutor v7 — standalone Telegram bot.
+Flow: voice/text -> single Gemini call (transcribe + tutor) -> text reply first -> Edge TTS voice -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
 Only dependency: edge-tts. Keys in local .env (never share).
 """
-import datetime, json, os, subprocess, sys, tempfile, time
+import base64, datetime, json, os, subprocess, sys, tempfile, threading, time
 import urllib.request, urllib.error, uuid
 from collections import Counter
 from pathlib import Path
@@ -24,19 +24,19 @@ def load_env():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1); env[k.strip()] = v.strip().strip('"').strip("'")
-    for k in list(env) + ["TELEGRAM_BOT_TOKEN","GROQ_API_KEY","GROQ_MODEL",
+    for k in list(env) + ["TELEGRAM_BOT_TOKEN","GEMINI_API_KEY","GEMINI_MODEL",
             "TTS_VOICE","TTS_VOICE_EN","TTS_VOICE_AR","TTS_ARABIC","TTS_RATE"]:
         if os.environ.get(k): env[k] = os.environ[k]
     return env
 
 ENV = load_env()
-BOT_TOKEN = ENV.get("TELEGRAM_BOT_TOKEN",""); GROQ_KEY = ENV.get("GROQ_API_KEY","")
-GROQ_MODEL = ENV.get("GROQ_MODEL","openai/gpt-oss-120b")
-# Clear voices: Guy (US male, clear) / Hamed (Saudi Arabic male). Alternatives in README.
-VOICE_EN = ENV.get("TTS_VOICE_EN") or ENV.get("TTS_VOICE") or "en-US-GuyNeural"
+BOT_TOKEN = ENV.get("TELEGRAM_BOT_TOKEN",""); GEMINI_KEY = ENV.get("GEMINI_API_KEY","")
+GEMINI_MODEL = ENV.get("GEMINI_MODEL","gemini-3.5-flash-lite")
+# Natural voices: Brian (US male) / Hamed (Saudi Arabic male, off by default).
+VOICE_EN = ENV.get("TTS_VOICE_EN") or ENV.get("TTS_VOICE") or "en-US-BrianNeural"
 VOICE_AR = ENV.get("TTS_VOICE_AR","ar-SA-HamedNeural")
-TTS_ARABIC = ENV.get("TTS_ARABIC","1") == "1"
-TTS_RATE = ENV.get("TTS_RATE","-10%")  # slightly slow = clearer for B1
+TTS_ARABIC = ENV.get("TTS_ARABIC","0") == "1"
+TTS_RATE = ENV.get("TTS_RATE","-5%")  # comfortable pace for B1
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 
@@ -96,19 +96,19 @@ Cybersecurity graduate (Security+, CCNA, ISO 27001) job-seeking in Saudi Arabia.
 Today core axis: {core}. Secondary axis: {secondary}. Prepared topic: {topic}
 His repeated error categories: {cats or 'none yet'}. Recent corrections: {recent}
 Focus corrections on the repeated categories and today's axes first.
-Rules: direct, no flattery; max 2 corrections; spoken reply 2-4 short sentences ending with one question.
+Rules: warm, patient private teacher; simple B1 words; ONE correction only (the most important); spoken_reply max 2 short sentences (under 35 words) ending with ONE easy question; correction_ar one short friendly Arabic sentence written ONLY in Arabic script: transliterate any English word into Arabic letters (e.g. routine = روتين), never Latin letters, because it will be read aloud by an Arabic voice.
 If his message is a QUESTION about English (Arabic/meaning/pronunciation), explain simply in correction_ar,
 give pronunciation in syllables if asked, example in corrected_sentence, do not count as error (category "question").
 Give ONE useful new word per reply, ideally from his error/topic, with Arabic meaning + example.
 Score this turn 0-100 per skill honestly (B1 ~40, B2 ~65).
 Reply ONLY valid JSON:
-{{"spoken_reply":"<English, ends with question>","corrected_sentence":"<or empty>",
+{{"transcript":"<exact transcript if audio, else empty>","spoken_reply":"<English, ends with question>","corrected_sentence":"<or empty>",
 "correction_ar":"<short Arabic reason or empty>","error_category":"tense|articles|word_order|vocabulary|pronunciation|fillers|grammar|question|none",
 "new_word":{{"word":"","meaning_ar":"","example":""}},
 "scores":{{"grammar":0,"vocabulary":0,"pronunciation":0,"fluency":0}}}}"""
 
 # ---------- http / telegram ----------
-def http_json(url,payload,headers=None,timeout=60):
+def http_json(url,payload,headers=None,timeout=180):
     req=urllib.request.Request(url,data=json.dumps(payload).encode(),method="POST")
     req.add_header("Content-Type","application/json"); req.add_header("User-Agent","Mozilla/5.0")
     for k,v in (headers or {}).items(): req.add_header(k,v)
@@ -129,38 +129,78 @@ def send_voice(cid,mp3): http_multipart(f"{TG}/sendVoice",{"chat_id":str(cid)},"
 def send_doc(cid,path): http_multipart(f"{TG}/sendDocument",{"chat_id":str(cid)},"document",path.name,path.read_bytes())
 def download_voice(fid):
     fp=http_json(f"{TG}/getFile",{"file_id":fid})["result"]["file_path"]
-    with urllib.request.urlopen(f"{TG_FILE}/{fp}",timeout=60) as r: return r.read()
+    with urllib.request.urlopen(f"{TG_FILE}/{fp}",timeout=180) as r: return r.read()
+
+GEMINI_URL="https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+def gemini_text(parts,json_mode=False,system=None):
+    payload={"contents":[{"role":"user","parts":parts}],
+      "generationConfig":{"temperature":0.6,"maxOutputTokens":500,
+        "thinkingConfig":{"thinkingLevel":"minimal"}}}
+    if json_mode: payload["generationConfig"]["responseMimeType"]="application/json"
+    if system: payload["systemInstruction"]={"parts":[{"text":system}]}
+    t0=time.time()
+    for attempt in range(3):
+        try:
+            r=http_json(GEMINI_URL.format(model=GEMINI_MODEL),payload,
+                headers={"x-goog-api-key":GEMINI_KEY},timeout=60); break
+        except urllib.error.HTTPError as e:
+            if e.code not in (429,500,503) or attempt==2: raise
+            print(f"[gemini {e.code} retry]",flush=True); time.sleep(1.5*(attempt+1))
+    print(f"[gemini {time.time()-t0:.1f}s]",flush=True)
+    cands=r.get("candidates") or []
+    if not cands: raise RuntimeError(f"Gemini empty response: {str(r)[:200]}")
+    parts_out=(cands[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text","") for p in parts_out).strip()
 
 def transcribe(audio):
-    r=http_multipart("https://api.groq.com/openai/v1/audio/transcriptions",
-        {"model":"whisper-large-v3-turbo","language":"en"},"file","voice.ogg",audio,
-        headers={"Authorization":f"Bearer {GROQ_KEY}"})
-    return r.get("text","").strip()
+    # Telegram voice = OGG/Opus; Gemini accepts audio/ogg inline (<=20MB total request)
+    return gemini_text([
+        {"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
+        {"text":"Transcribe this English speech exactly. Reply with only the transcript, no quotes, no explanation."}])
 
-def tutor_reply(s,user_text):
-    msgs=[{"role":"system","content":system_prompt(s)}]+s["history"][-10:]+[{"role":"user","content":user_text}]
-    r=http_json("https://api.groq.com/openai/v1/chat/completions",
-        {"model":GROQ_MODEL,"messages":msgs,"temperature":0.6,"response_format":{"type":"json_object"}},
-        headers={"Authorization":f"Bearer {GROQ_KEY}"})
-    raw=r["choices"][0]["message"]["content"]
+def parse_tutor_json(raw):
+    txt=raw.strip()
+    if txt.startswith("```"):
+        txt=txt.strip("`")
+        if txt.lower().startswith("json"): txt=txt[4:].strip()
     try:
-        d=json.loads(raw)
-        return {"spoken_reply":str(d.get("spoken_reply","")).strip(),
+        d=json.loads(txt)
+        return {"transcript":str(d.get("transcript","")).strip(),"spoken_reply":str(d.get("spoken_reply","")).strip(),
           "corrected_sentence":str(d.get("corrected_sentence","")).strip(),
           "correction_ar":str(d.get("correction_ar","")).strip(),
           "error_category":str(d.get("error_category","none")).strip(),
           "new_word":d.get("new_word") or {},"scores":d.get("scores") or {}}
     except Exception:
-        return {"spoken_reply":raw.strip(),"corrected_sentence":"","correction_ar":"",
+        return {"transcript":"","spoken_reply":raw.strip(),"corrected_sentence":"","correction_ar":"",
                 "error_category":"none","new_word":{},"scores":{}}
 
+def tutor_reply_audio(s,audio):
+    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-6:])
+    prompt=((f"Conversation so far:\n{hist}\n\n" if hist else "")
+      +"Listen to Mohamed's voice message. Put his exact words in transcript, then reply as his teacher.")
+    raw=gemini_text([{"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
+                     {"text":prompt}],json_mode=True,system=system_prompt(s))
+    return parse_tutor_json(raw)
+
+def tutor_reply(s,user_text):
+    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-6:])
+    prompt=(f"Conversation so far:\n{hist}\n\n" if hist else "")+f"Mohamed says: {user_text}"
+    raw=gemini_text([{"text":prompt}],json_mode=True,system=system_prompt(s))
+    return parse_tutor_json(raw)
+
+FALLBACK={"en":"en-US-BrianNeural","ar":"ar-SA-HamedNeural"}
 def tts(text,voice):
-    out=Path(tempfile.gettempdir())/f"tutor-{uuid.uuid4().hex}.mp3"
-    try:
-        subprocess.run([sys.executable,"-m","edge_tts","--voice",voice,"--rate",TTS_RATE,
-            "--text",text,"--write-media",str(out)],check=True,capture_output=True,timeout=60)
-        return out if out.exists() and out.stat().st_size>0 else None
-    except Exception as e: print(f"[tts failed] {e}"); return None
+    fb=FALLBACK["ar" if voice.startswith("ar") else "en"]
+    for v in ([voice] if voice==fb else [voice,fb]):
+        out=Path(tempfile.gettempdir())/f"tutor-{uuid.uuid4().hex}.mp3"; t0=time.time()
+        try:
+            subprocess.run([sys.executable,"-m","edge_tts","--voice",v,"--rate",TTS_RATE,
+                "--text",text,"--write-media",str(out)],check=True,capture_output=True,timeout=25)
+            if out.exists() and out.stat().st_size>0:
+                print(f"[tts {v} {time.time()-t0:.1f}s]",flush=True); return out
+        except Exception as e: print(f"[tts {v} failed {time.time()-t0:.1f}s] {e}",flush=True)
+    return None
 
 # ---------- session / report ----------
 def ensure_session(s):
@@ -214,7 +254,7 @@ def handle(s,msg):
     if s["owner_chat_id"] is None:
         s["owner_chat_id"]=cid; save_state(s)
         core,secondary,topic=today_plan()
-        send_text(cid,f"أهلاً محمد، أنا أستاذك v5.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
+        send_text(cid,f"أهلاً محمد، أنا أستاذك v6.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
         return
     if cid!=s["owner_chat_id"]: return
     text=(msg.get("text") or "").strip()
@@ -250,14 +290,14 @@ def handle(s,msg):
         send_doc(cid,path); return
     if text.startswith("/"): send_text(cid,HELP); return
 
-    if "voice" in msg:
-        user_text=transcribe(download_voice(msg["voice"]["file_id"]))
-        if not user_text: send_text(cid,"ما سمعتك كويس، ارسل الفويس تاني."); return
-    elif text: user_text=text
-    else: send_text(cid,"ارسل فويس نوت بالإنجليزي."); return
-
     sess=ensure_session(s)
-    reply=tutor_reply(s,user_text)
+    if "voice" in msg:
+        reply=tutor_reply_audio(s,download_voice(msg["voice"]["file_id"]))
+        user_text=reply.get("transcript","")
+        if not user_text: send_text(cid,"ما سمعتك كويس، ارسل الفويس تاني."); return
+    elif text:
+        user_text=text; reply=tutor_reply(s,user_text)
+    else: send_text(cid,"ارسل فويس نوت بالإنجليزي."); return
     spoken=reply["spoken_reply"] or "Good. Tell me more about your day."
     sess["turns"]+=1
     s["history"]=(s["history"]+[{"role":"user","content":user_text},
@@ -282,25 +322,27 @@ def handle(s,msg):
         except (TypeError,ValueError): pass
     save_state(s)
 
-    mp3=tts(spoken,VOICE_EN)
-    if mp3: send_voice(cid,mp3); mp3.unlink(missing_ok=True)
-    if TTS_ARABIC and reply["correction_ar"]:
-        mp3=tts(reply["correction_ar"],VOICE_AR)
-        if mp3: send_voice(cid,mp3); mp3.unlink(missing_ok=True)
-
     lines=[f"🗣 إنت قلت:\n{user_text}"]
     if reply["corrected_sentence"]: lines.append(f"✅ الصح:\n{reply['corrected_sentence']}")
     if reply["correction_ar"]: lines.append(f"💡 السبب:\n{reply['correction_ar']}")
     if isinstance(nw,dict) and nw.get("word"):
         lines.append(f"📚 كلمة جديدة: {nw['word']} = {nw.get('meaning_ar','')}\n{nw.get('example','')}")
     lines.append(f"💬 ردي:\n{spoken}")
-    lines.append(f"⏱ زمن الجلسة لحدي هسي: {fmt_duration(session_seconds(s))}")
-    send_text(cid,"\n\n".join(lines))
+    send_text(cid,"\n\n".join(lines))  # text first, voice after
+    jobs=[(spoken,VOICE_EN)]
+    if TTS_ARABIC and reply["correction_ar"]: jobs.append((reply["correction_ar"],VOICE_AR))
+    results={}
+    def gen(i,t,v): results[i]=tts(t,v)
+    threads=[threading.Thread(target=gen,args=(i,t,v)) for i,(t,v) in enumerate(jobs)]
+    [t.start() for t in threads]; [t.join() for t in threads]
+    for i in sorted(results):
+        mp3=results[i]
+        if mp3: send_voice(cid,mp3); mp3.unlink(missing_ok=True)
 
 def main():
-    if not BOT_TOKEN or not GROQ_KEY:
-        print("ناقص مفاتيح: املأ TELEGRAM_BOT_TOKEN و GROQ_API_KEY في .env"); sys.exit(1)
-    s=load_state(); print(f"Voice tutor v5 running. EN={VOICE_EN} AR={VOICE_AR} model={GROQ_MODEL}")
+    if not BOT_TOKEN or not GEMINI_KEY:
+        print("ناقص مفاتيح: املأ TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في .env"); sys.exit(1)
+    s=load_state(); print(f"Voice tutor v7 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
     offset=None
     while True:
         try:
