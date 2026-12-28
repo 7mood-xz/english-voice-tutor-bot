@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v7 — standalone Telegram bot.
-Flow: voice/text -> single Gemini call (transcribe + tutor) -> text reply first -> Edge TTS voice -> Telegram.
+Mohamed's English voice tutor v6 — standalone Telegram bot.
+Flow: voice -> Gemini audio transcription -> Gemini LLM tutor -> Edge TTS -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
 Only dependency: edge-tts. Keys in local .env (never share).
@@ -31,12 +31,12 @@ def load_env():
 
 ENV = load_env()
 BOT_TOKEN = ENV.get("TELEGRAM_BOT_TOKEN",""); GEMINI_KEY = ENV.get("GEMINI_API_KEY","")
-GEMINI_MODEL = ENV.get("GEMINI_MODEL","gemini-3.5-flash-lite")
-# Natural voices: Brian (US male) / Hamed (Saudi Arabic male, off by default).
-VOICE_EN = ENV.get("TTS_VOICE_EN") or ENV.get("TTS_VOICE") or "en-US-BrianNeural"
+GEMINI_MODEL = ENV.get("GEMINI_MODEL","gemini-2.5-flash")
+# Clear voices: Guy (US male, clear) / Hamed (Saudi Arabic male). Alternatives in README.
+VOICE_EN = ENV.get("TTS_VOICE_EN") or ENV.get("TTS_VOICE") or "en-US-GuyNeural"
 VOICE_AR = ENV.get("TTS_VOICE_AR","ar-SA-HamedNeural")
-TTS_ARABIC = ENV.get("TTS_ARABIC","0") == "1"
-TTS_RATE = ENV.get("TTS_RATE","-5%")  # comfortable pace for B1
+TTS_ARABIC = ENV.get("TTS_ARABIC","1") == "1"
+TTS_RATE = ENV.get("TTS_RATE","-10%")  # slightly slow = clearer for B1
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 
@@ -246,7 +246,7 @@ def write_report(s,ended=False):
 
 HELP=("الأوامر:\n/today خطة اليوم والمحاور\n/words كلمات اليوم الخمسة\n/review مراجعة كلمات قديمة\n"
  "/interview وضع مقابلة شغل\n/normal وضع عادي\n/level مستواك\n/errors أخطاءك المتكررة\n"
- "/end إنهاء الجلسة + تقرير ومدة\n/report آخر تقرير\n/reset محادثة جديدة\n"
+ "/end إنهاء الجلسة + تقرير ومدة\n/report آخر تقرير\n/streak أيام الدراسة المتتالية\n/reset محادثة جديدة\n"
  "ارسل فويس بالإنجليزي ونتكلم. اسأل بالعربي عن معنى/نطق أي كلمة.")
 
 def handle(s,msg):
@@ -281,7 +281,12 @@ def handle(s,msg):
     if text=="/reset": s["history"]=[]; save_state(s); send_text(cid,"محادثة جديدة. ارسل فويس."); return
     if text=="/report":
         path,dur=write_report(s); send_doc(cid,path); return
+    if text=="/streak":
+        days=sorted(set(s.get("study_days",[])))
+        send_text(cid,f"🔥 أيام دراسة مسجلة: {len(days)}\nآخر يوم: {days[-1] if days else 'لسه ما بديت'}"); return
     if text=="/end":
+        import datetime as _dt
+        s.setdefault("study_days",[]).append(str(_dt.date.today()))
         if not s.get("session"): send_text(cid,"ما في جلسة شغالة. /today للبدء."); return
         path,dur=write_report(s,ended=True)
         mins=round(session_seconds(s)/60)
