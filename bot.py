@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v6 — standalone Telegram bot.
+Mohamed's English voice tutor v9 — standalone Telegram bot.
 Flow: voice -> Gemini audio transcription -> Gemini LLM tutor -> Edge TTS -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
@@ -88,22 +88,50 @@ def system_prompt(s):
     core, secondary, topic = today_plan()
     cats, recent = repeated_errors(s)
     scores = s["level"]["scores"]; avg = sum(scores.values())/len(scores)
+    recent_topics = s.get("recent_topics", [])[-6:]
+    turns_on_topic = s.get("turns_on_topic", 0)
     mode = ("INTERVIEW MODE: act as a Saudi IT hiring manager. Ask one interview "
-            "question at a time, then correct his answer briefly." if s["mode"]=="interview"
-            else "Normal tutor mode.")
-    return f"""You are Mohamed's English teacher. Sudanese, lives in Riyadh, level {level_name(avg)} (baseline B1, target B2+/C1).
+            "question at a time, react naturally to his answer, correct only real errors briefly."
+            if s["mode"]=="interview" else "Normal tutor mode: a real conversation partner first, teacher second.")
+    shift = ("IMPORTANT: you have spent about 4+ turns on the current topic. Naturally shift to a NEW topic "
+             "in this reply (daily life, work, tech, life in Saudi Arabia, plans, food, family, hobbies). "
+             if turns_on_topic >= 4 else "")
+    return f"""You are Mohamed's English teacher and conversation partner. Sudanese, lives in Riyadh, level {level_name(avg)} (baseline B1, target B2+/C1).
 Cybersecurity graduate (Security+, CCNA, ISO 27001) job-seeking in Saudi Arabia. {mode}
-Today core axis: {core}. Secondary axis: {secondary}. Prepared topic: {topic}
+Today core axis: {core}. Secondary axis: {secondary}. Prepared topic (use only if conversation has not started): {topic}
 His repeated error categories: {cats or 'none yet'}. Recent corrections: {recent}
-Focus corrections on the repeated categories and today's axes first.
-Rules: warm, patient private teacher; simple B1 words; ONE correction only (the most important); spoken_reply max 2 short sentences (under 35 words) ending with ONE easy question; correction_ar one short friendly Arabic sentence written ONLY in Arabic script: transliterate any English word into Arabic letters (e.g. routine = روتين), never Latin letters, because it will be read aloud by an Arabic voice.
-If his message is a QUESTION about English (Arabic/meaning/pronunciation), explain simply in correction_ar,
-give pronunciation in syllables if asked, example in corrected_sentence, do not count as error (category "question").
-Give ONE useful new word per reply, ideally from his error/topic, with Arabic meaning + example.
-Score this turn 0-100 per skill honestly (B1 ~40, B2 ~65).
+Recent topics already covered: {recent_topics or 'none yet'}. Turns on current topic: {turns_on_topic}. {shift}
+
+CORRECTION RULES (strict):
+- Correct ONLY if there is a REAL error: wrong grammar/tense/article/word order, wrong word choice, or a sentence a native speaker would not say. Minor style preferences, acceptable informal English, fillers like "so/uh" alone, and sentences that are already correct and natural are NOT errors.
+- If his English is correct/natural: corrected_sentence MUST be empty, correction_ar MUST be empty, error_category MUST be "none", and briefly praise him inside spoken_reply (e.g. "That sentence was perfect, by the way."). Do NOT invent a correction, do NOT rewrite a correct sentence in different words.
+- If there IS a real error: fix ONLY the single most important error. corrected_sentence must be his FULL sentence with that one fix, preserving his complete meaning and all his ideas. NEVER truncate, shorten, summarise, or drop parts of his sentence. If he said three things, the corrected version still says all three.
+- correction_ar: explain the reason clearly in Arabic, 1-2 short sentences. Latin English terms/words are allowed inside the Arabic explanation (Arabic voice is off, it is text only).
+
+NEW WORD RULES:
+- Give a new word ONLY when it is genuinely useful for jobs, interviews, IT/cybersecurity, or it comes directly from his error or something he just tried to say. Otherwise new_word word/meaning_ar/example MUST all be empty. No random word every reply. Never repeat a word already taught recently.
+
+SPOKEN REPLY RULES:
+- spoken_reply is a natural human conversation, NOT a quiz: 3-5 sentences, 50-90 words. React to what he actually said, share a thought, opinion, small story or follow-up comment like a real person, then end with exactly ONE question. Do not interrogate; do not ask a new interview-style question every turn without reacting first. Simple B1-B2 words, warm tone. In interview mode keep it professional but still react before the next question.
+
+TOPIC RULES:
+- Read the conversation history. NEVER repeat a question you already asked, in any wording. Never loop on the same subject.
+- After about 4 turns on one topic, naturally shift topic. Vary topics: daily life, work and job search, technology, life in Saudi Arabia, plans, food, family, hobbies, his projects.
+- Set "topic" to a short label of the topic your reply is mainly about (2-4 words, English).
+
+INPUT MODE RULES:
+- The user prompt tells you the input channel. Voice input: input_mode="voice", correct his SPEAKING (ignore spelling/punctuation in transcript).
+- Text input in English: input_mode="writing", correct his WRITING (spelling, punctuation, grammar).
+- Text input that is an Arabic question about English (meaning/pronunciation/grammar): input_mode="question", error_category="question", explain simply in correction_ar, put a clear example in corrected_sentence, do not count as error.
+- If he asks for both speaking and writing correction: input_mode="both", do both in the one correction.
+- text_only=true ONLY if he explicitly asks for text only / no voice. Otherwise false.
+
+Score this turn 0-100 per skill honestly (B1 ~40, B2 ~65). For text input, pronunciation score = his recent level, do not punish.
 Reply ONLY valid JSON:
-{{"transcript":"<exact transcript if audio, else empty>","spoken_reply":"<English, ends with question>","corrected_sentence":"<or empty>",
-"correction_ar":"<short Arabic reason or empty>","error_category":"tense|articles|word_order|vocabulary|pronunciation|fillers|grammar|question|none",
+{{"transcript":"<exact transcript if audio, else empty>","input_mode":"voice|writing|question|both","text_only":false,
+"topic":"<2-4 words>","spoken_reply":"<50-90 words, 3-5 sentences, ends with one question>",
+"corrected_sentence":"<full corrected sentence, or empty if correct>","correction_ar":"<Arabic reason, or empty>",
+"error_category":"tense|articles|word_order|vocabulary|pronunciation|fillers|grammar|question|none",
 "new_word":{{"word":"","meaning_ar":"","example":""}},
 "scores":{{"grammar":0,"vocabulary":0,"pronunciation":0,"fluency":0}}}}"""
 
@@ -135,7 +163,7 @@ GEMINI_URL="https://generativelanguage.googleapis.com/v1beta/models/{model}:gene
 
 def gemini_text(parts,json_mode=False,system=None):
     payload={"contents":[{"role":"user","parts":parts}],
-      "generationConfig":{"temperature":0.6,"maxOutputTokens":500,
+      "generationConfig":{"temperature":0.8,"maxOutputTokens":900,
         "thinkingConfig":{"thinkingLevel":"minimal"}}}
     if json_mode: payload["generationConfig"]["responseMimeType"]="application/json"
     if system: payload["systemInstruction"]={"parts":[{"text":system}]}
@@ -170,22 +198,27 @@ def parse_tutor_json(raw):
           "corrected_sentence":str(d.get("corrected_sentence","")).strip(),
           "correction_ar":str(d.get("correction_ar","")).strip(),
           "error_category":str(d.get("error_category","none")).strip(),
+          "input_mode":str(d.get("input_mode","")).strip(),
+          "text_only":bool(d.get("text_only",False)),
+          "topic":str(d.get("topic","")).strip(),
           "new_word":d.get("new_word") or {},"scores":d.get("scores") or {}}
     except Exception:
         return {"transcript":"","spoken_reply":raw.strip(),"corrected_sentence":"","correction_ar":"",
-                "error_category":"none","new_word":{},"scores":{}}
+                "error_category":"none","input_mode":"","text_only":False,"topic":"",
+                "new_word":{},"scores":{}}
 
 def tutor_reply_audio(s,audio):
-    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-6:])
-    prompt=((f"Conversation so far:\n{hist}\n\n" if hist else "")
-      +"Listen to Mohamed's voice message. Put his exact words in transcript, then reply as his teacher.")
+    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
+    prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+      +"INPUT CHANNEL: voice. Listen to Mohamed's voice message. Put his exact words in transcript, then reply as his teacher.")
     raw=gemini_text([{"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
                      {"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
 
 def tutor_reply(s,user_text):
-    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-6:])
-    prompt=(f"Conversation so far:\n{hist}\n\n" if hist else "")+f"Mohamed says: {user_text}"
+    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
+    prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+      +f"INPUT CHANNEL: text. Detect intent: English text = correct writing; Arabic question about English = explain; explicit request for both = both.\nMohamed writes: {user_text}")
     raw=gemini_text([{"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
 
@@ -215,7 +248,7 @@ def fmt_duration(sec):
 def session_seconds(s):
     if not s.get("session"): return 0
     start=datetime.datetime.fromisoformat(s["session"]["started_at"])
-    return (datetime.datetime.now()-start).total_seconds()
+    return min((datetime.datetime.now()-start).total_seconds(), 3*3600)
 
 def level_text(s):
     sc=s["level"]["scores"]; avg=sum(sc.values())/len(sc)
@@ -247,7 +280,7 @@ def write_report(s,ended=False):
 HELP=("الأوامر:\n/today خطة اليوم والمحاور\n/words كلمات اليوم الخمسة\n/review مراجعة كلمات قديمة\n"
  "/interview وضع مقابلة شغل\n/normal وضع عادي\n/level مستواك\n/errors أخطاءك المتكررة\n"
  "/end إنهاء الجلسة + تقرير ومدة\n/report آخر تقرير\n/streak أيام الدراسة المتتالية\n/reset محادثة جديدة\n"
- "ارسل فويس بالإنجليزي ونتكلم. اسأل بالعربي عن معنى/نطق أي كلمة.")
+ "ارسل فويس بالإنجليزي ونتكلم (تصحيح كلام)، أو اكتب بالإنجليزي (تصحيح كتابة)، أو اسأل بالعربي عن معنى/نطق أي كلمة. قول \"نص بس\" لو ما داير فويس.")
 
 def handle(s,msg):
     cid=msg["chat"]["id"]
@@ -278,7 +311,7 @@ def handle(s,msg):
         if s.get("session"): s["session"]["mode"]=s["mode"]
         save_state(s)
         send_text(cid,"🎤 وضع مقابلة: أنا مدير توظيف IT. ارسل فويس: Tell me about yourself." if s["mode"]=="interview" else "رجعنا للوضع العادي. ارسل فويس."); return
-    if text=="/reset": s["history"]=[]; save_state(s); send_text(cid,"محادثة جديدة. ارسل فويس."); return
+    if text=="/reset": s["history"]=[]; s["recent_topics"]=[]; s["turns_on_topic"]=0; save_state(s); send_text(cid,"محادثة جديدة. ارسل فويس."); return
     if text=="/report":
         path,dur=write_report(s); send_doc(cid,path); return
     if text=="/streak":
@@ -306,7 +339,13 @@ def handle(s,msg):
     spoken=reply["spoken_reply"] or "Good. Tell me more about your day."
     sess["turns"]+=1
     s["history"]=(s["history"]+[{"role":"user","content":user_text},
-                                {"role":"assistant","content":spoken}])[-20:]
+                                {"role":"assistant","content":spoken}])[-40:]
+    topic_label=(reply.get("topic") or "").strip().lower()
+    if topic_label:
+        prev=(s.get("recent_topics") or [None])[-1]
+        s["turns_on_topic"]=s.get("turns_on_topic",0)+1 if topic_label==prev else 1
+        if topic_label!=prev:
+            s["recent_topics"]=(s.get("recent_topics",[])+[topic_label])[-12:]
     if reply["corrected_sentence"] and reply["error_category"] not in ("question","none"):
         s["errors"].append({"date":str(datetime.date.today()),"said":user_text,
             "corrected":reply["corrected_sentence"],"category":reply["error_category"]})
@@ -327,13 +366,21 @@ def handle(s,msg):
         except (TypeError,ValueError): pass
     save_state(s)
 
+    mode_label={"voice":"🎙 تصحيح كلام","writing":"✍️ تصحيح كتابة",
+                "question":"❓ شرح","both":"🎙✍️ تصحيح كلام وكتابة"}.get(reply.get("input_mode",""),"")
     lines=[f"🗣 إنت قلت:\n{user_text}"]
-    if reply["corrected_sentence"]: lines.append(f"✅ الصح:\n{reply['corrected_sentence']}")
+    if mode_label: lines.append(mode_label)
+    if reply["corrected_sentence"]:
+        label="📌 مثال:" if reply["error_category"]=="question" else "✅ الصح:"
+        lines.append(f"{label}\n{reply['corrected_sentence']}")
+    elif reply["error_category"]=="none":
+        lines.append("✅ كلامك صح، ما في تصحيح المرة دي.")
     if reply["correction_ar"]: lines.append(f"💡 السبب:\n{reply['correction_ar']}")
     if isinstance(nw,dict) and nw.get("word"):
         lines.append(f"📚 كلمة جديدة: {nw['word']} = {nw.get('meaning_ar','')}\n{nw.get('example','')}")
     lines.append(f"💬 ردي:\n{spoken}")
     send_text(cid,"\n\n".join(lines))  # text first, voice after
+    if reply.get("text_only"): return
     jobs=[(spoken,VOICE_EN)]
     if TTS_ARABIC and reply["correction_ar"]: jobs.append((reply["correction_ar"],VOICE_AR))
     results={}
@@ -347,7 +394,7 @@ def handle(s,msg):
 def main():
     if not BOT_TOKEN or not GEMINI_KEY:
         print("ناقص مفاتيح: املأ TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في .env"); sys.exit(1)
-    s=load_state(); print(f"Voice tutor v7 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
+    s=load_state(); print(f"Voice tutor v9 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
     offset=None
     while True:
         try:
