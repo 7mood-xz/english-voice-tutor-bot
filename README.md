@@ -31,7 +31,7 @@ Edge TTS (en-US-BrianNeural)            ← spoken English reply, generated in p
 Telegram voice + structured text card
 ```
 
-- **Single-file Python** (`bot.py`, ~320 lines), standard library only except `edge-tts`
+- **Single-file Python** (`bot.py`, ~700 lines), standard library only except `edge-tts`
 - **No framework, no database** — Telegram Bot API via long polling with `urllib`; state persisted in a local `state.json` (errors, vocabulary, level, sessions)
 - **Structured LLM output** — the model must reply in a fixed JSON schema (spoken reply, correction, Arabic reason, error category, new word, per-skill scores), parsed defensively with a plain-text fallback
 - **Single-owner bot** — the first chat to message it becomes the owner; all other chats are ignored
@@ -82,6 +82,10 @@ Just send a voice note to start talking. Commands are extras:
 | `/end` | End session: duration + auto-generated report file |
 | `/report` | Generate a report anytime |
 | `/reset` | Clear conversation history |
+| `/streak` | Consecutive study days |
+| `/leveltest` | Weekly level test: fresh questions every run, per-skill scores + CEFR, compared with last week |
+| `/shadow` | Shadowing round: listen, repeat, pronunciation score + fix |
+| `/cancel` | Cancel the running test/round |
 
 ## Version history
 
@@ -95,6 +99,10 @@ Built iteratively from daily use — each version came from real feedback during
 
 - **v6** — Switched from Groq to Gemini after Groq returned 403 from the VPS IP; Gemini handles both transcription and tutoring. Note: Gemini 2.5 models are closed to new users — use `gemini-3.5-flash-lite`.
 - **v7** — Speed and comfort: text reply sent first (no waiting for TTS), parallel voice generation, single Gemini call for voice turns, minimal thinking, retry on 429/5xx, natural Brian voice, Arabic correction written in Arabic script only and shown as text (Arabic TTS off by default), no session timer in replies, warmer private-teacher prompt (one correction, short reply, one easy question). Deployed 24/7 on a Hetzner VPS behind systemd.
+
+- **v8** — `/streak`: consecutive study days, recorded when a session ends with `/end`.
+- **v9** — Correction quality: correct only real errors (no invented corrections, full meaning preserved), useful new words only (no random word per reply), natural 3-5 sentence spoken replies, topic variety with no repeated questions, writing vs voice vs Arabic-question input modes, readable session report with duration capped at 3 hours.
+- **v10** — Weekly `/leveltest` (12 fresh items: grammar/vocab MCQ, writing, listening, speaking, shadowing; per-skill scores incl. listening, CEFR estimate, week-over-week comparison), `/shadow` pronunciation rounds with per-sentence scoring, `/today` daily plan (25 min conversation + 10 shadowing + 10 word review with live checkboxes), structured correction explanations (why -> better -> word differences).
 
 ## Roadmap
 
