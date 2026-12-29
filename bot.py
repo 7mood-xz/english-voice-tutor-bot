@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v11 — standalone Telegram bot.
+Mohamed's English voice tutor v12 — standalone Telegram bot.
 Flow: voice -> Gemini audio transcription -> Gemini LLM tutor -> Edge TTS -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
@@ -52,8 +52,65 @@ DAILY = [
 ]
 SKILLS = ["grammar","vocabulary","pronunciation","fluency"]
 
-def today_plan():
-    return DAILY[datetime.date.today().weekday()]
+TOPIC_BANK = [
+ "Tell me about your morning routine. What do you do first?",
+ "What food do you like cooking or eating at home?",
+ "Describe your city, Riyadh. What do you like about it?",
+ "What did you do last weekend? Tell me the story.",
+ "Talk about a hobby you enjoy or want to start.",
+ "Describe your family and what you do together.",
+ "What is your favourite place to relax, and why?",
+ "Talk about your phone and the apps you use every day.",
+ "What are your plans for the next three months?",
+ "Describe a good teacher you had. Why was he good?",
+ "Talk about shopping: what do you buy every week?",
+ "What music or videos do you enjoy in your free time?",
+ "Describe your laptop and how you use it for work.",
+ "Tell me about a problem you fixed at work or at home.",
+ "What job do you want, and why is it good for you?",
+ "Talk about learning English: what is hard, what is easy?",
+ "Describe a trip you took or a trip you want to take.",
+ "What do you do when you feel tired or stressed?",
+ "Talk about your friends. How do you spend time together?",
+ "Describe the weather in Riyadh and your favourite season.",
+ "What skill do you want to learn this year? Why?",
+ "Talk about money: how do you save or spend wisely?",
+ "Describe your dream house or apartment.",
+ "Tell me about your internship: what did you learn there?",
+ "What makes a good team at work, in your opinion?",
+ "Talk about a film or series you watched recently.",
+]
+
+def _topic_used_recently(s, topic):
+    return topic in [x.get("topic") for x in s.get("recent_session_topics", [])[-7:]]
+
+def ensure_daily_topic(s, force_new=False):
+    dp = daily_progress(s)
+    if dp.get("topic") and not force_new:
+        return dp["topic"]
+    recent = s.get("recent_session_topics", [])
+    week_ago = str(datetime.date.today() - datetime.timedelta(days=6))
+    internship_used = any("internship" in str(x.get("topic","")).lower()
+                          and str(x.get("date","")) >= week_ago for x in recent)
+    pool = [x for x in TOPIC_BANK if not _topic_used_recently(s, x)]
+    if internship_used:
+        pool = [x for x in pool if "internship" not in x.lower()]
+    if not pool:
+        pool = [x for x in TOPIC_BANK if x != dp.get("topic")] or TOPIC_BANK[:]
+    rng = random.Random(f"{datetime.date.today()}-{len(recent)}-{dp.get('sessions_started',0)}")
+    topic = rng.choice(pool)
+    dp["topic"] = topic
+    s["recent_session_topics"] = (recent + [{"date": str(datetime.date.today()),
+                                              "topic": topic}])[-30:]
+    return topic
+
+def today_plan(s=None):
+    core, secondary, _old_topic = DAILY[datetime.date.today().weekday()]
+    if s is None:
+        topic = TOPIC_BANK[datetime.date.today().toordinal() % len(TOPIC_BANK)]
+    else:
+        topic = ensure_daily_topic(s)
+    return core, secondary, topic
 
 def level_name(score):
     return "A2" if score<35 else "B1" if score<55 else "B1+" if score<65 else "B2" if score<80 else "B2+/C1"
@@ -65,6 +122,7 @@ def default_state():
       "mode":"normal","session":None,"topic_index":0,
       # v11 additive keys (never reset existing progress)
       "plan":None,"awaiting_duration":False,"pending_repeat":None,"review":None,
+      "recent_session_topics":[],"last_lesson":None,"v12_migrated":False,
       "active_test":None,"shadow":None,"daily_progress":None,"study_days":[],
       "level_tests":[],"recent_topics":[],"turns_on_topic":0,"recent_shadow":[]}
 
@@ -95,8 +153,52 @@ def repeated_errors(s, n=5):
     recent = [e["corrected"] for e in s["errors"][-5:] if e.get("corrected")]
     return c.most_common(n), recent
 
+LESSONS = [
+ {"cat":"tense","title":"Past Simple: yesterday = finished","rule_ar":"مع yesterday / last week الفعل يكون ماضي بسيط: go→went, buy→bought, see→saw. ما تقول I go yesterday.","examples":["Yesterday I went to the market.","Last week I bought a new phone."]},
+ {"cat":"tense","title":"Present Perfect: have + done","rule_ar":"لتجربة أو شي حصل ولسه مهم هسي: I have done / I have seen. مع yesterday ما بنستعمل have.","examples":["I have worked with networks before.","I have not found a job yet."]},
+ {"cat":"tense","title":"will vs going to","rule_ar":"going to لخطة جاهزة، will لقرار سريع أو وعد.","examples":["I am going to study tonight.","I will help you now."]},
+ {"cat":"tense","title":"was/were vs did","rule_ar":"was/were مع صفة أو مكان، did مع فعل: I was tired. I did my work.","examples":["Yesterday I was very tired.","Yesterday I did my homework."]},
+ {"cat":"tense","title":"used to","rule_ar":"عادة قديمة وقفت: I used to live in Sudan = كنت ساكن هناك زمان.","examples":["I used to play football every week.","She used to work in a bank."]},
+ {"cat":"vocabulary","title":"make vs do","rule_ar":"do للمهام والنشاطات العامة، make لصنع شي جديد أو نتيجة.","examples":["I do my homework every day.","Please make coffee for us."]},
+ {"cat":"vocabulary","title":"borrow vs lend","rule_ar":"borrow = آخد من زول مؤقتاً، lend = أدي زول مؤقتاً.","examples":["Can I borrow your pen?","I can lend you my book."]},
+ {"cat":"vocabulary","title":"job vs work","rule_ar":"job وظيفة معدودة (a job)، work شغل عام ما بيتعد.","examples":["I am looking for a job.","I have a lot of work today."]},
+ {"cat":"grammar","title":"a / the","rule_ar":"a لشي أول مرة أو أي واحد، the لشي معروف ومحدد.","examples":["I saw a man near the office.","The man was my manager."]},
+ {"cat":"grammar","title":"much vs many","rule_ar":"many مع المعدود (books)، much مع غير المعدود (money, time).","examples":["How many books do you have?","How much time do you need?"]},
+ {"cat":"pronunciation","title":"comfortable = KUMF-ter-bul","rule_ar":"comfortable بتنطق KUMF-ter-bul، 3 مقاطع، الضغط على KUMF. ما تقول kom-for-TAY-bul.","examples":["I feel comfortable at home.","This chair is very comfortable."]},
+ {"cat":"pronunciation","title":"p vs b","rule_ar":"حرف p فيهو نفخة هوا: pen, people. حرف b بدون نفخة: ben, book.","examples":["Please park near the office.","The book is on the table."]},
+ {"cat":"fillers","title":"بدل like و exactly","rule_ar":"قلل like و exactly، واستعمل وقفة قصيرة أو for example لمن تدي مثال.","examples":["I like IT work, for example networks.","For example, I fixed the router yesterday."]},
+]
+
+def pick_lesson(s):
+    cats, _ = repeated_errors(s, 1)
+    top = cats[0][0] if cats else "tense"
+    # most days (4 of 7) tie the lesson to his top error category
+    if datetime.date.today().weekday() in (0, 2, 4, 6):
+        pool = [l for l in LESSONS if l["cat"] == top] or LESSONS
+    else:
+        pool = LESSONS
+    idx = datetime.date.today().toordinal() % len(pool)
+    lesson = pool[idx]
+    last = s.get("last_lesson") or {}
+    if last.get("title") == lesson["title"]:
+        pool2 = [l for l in (pool if len(pool) > 1 else LESSONS)
+                 if l["title"] != lesson["title"]]
+        if pool2: lesson = pool2[idx % len(pool2)]
+    return lesson
+
+def lesson_text(s, save=True):
+    lesson = pick_lesson(s)
+    if save:
+        s["last_lesson"] = {"date": str(datetime.date.today()), "title": lesson["title"]}
+        dp = daily_progress(s)
+        dp["lesson"] = lesson["title"]
+        dp["lesson_rule"] = lesson["rule_ar"]
+    ex = "\n".join(f"• {e}" for e in lesson["examples"])
+    return (f"📌 درس صغير: {lesson['title']}\n{lesson['rule_ar']}\n{ex}\n"
+            f"حاول تستعملها في كلامك هسي، واكتبها في كراسك.")
+
 def system_prompt(s):
-    core, secondary, topic = today_plan()
+    core, secondary, topic = today_plan(s)
     cats, recent = repeated_errors(s)
     scores = s["level"]["scores"]; avg = sum(scores.values())/len(scores)
     recent_topics = s.get("recent_topics", [])[-6:]
@@ -114,9 +216,10 @@ Cybersecurity graduate (Security+, CCNA, ISO 27001) job-seeking in Saudi Arabia.
 Today core axis: {core}. Secondary axis: {secondary}. Prepared topic (use only if conversation has not started): {topic}
 His repeated error categories: {cats or 'none yet'}. Recent corrections: {recent}
 Today target words (naturally create chances for him to use them, praise when he does): {target_words}. Recent topics already covered: {recent_topics or 'none yet'}. Turns on current topic: {turns_on_topic}. {shift}
+Today mini-lesson (create a natural chance for him to USE it in this conversation, praise correct use): {dp.get("lesson","none yet") if dp.get("date")==str(datetime.date.today()) else "none yet"} — {dp.get("lesson_rule","") if dp.get("date")==str(datetime.date.today()) else ""}
 
 CORRECTION RULES (strict) — SEPARATE the two kinds, Mohamed must always know which kind of error he made:
-- pronunciation_error: ONLY for voice input, ONLY a real mispronunciation. Name the EXACT word and sound in simple Arabic (e.g. كلمة routine نطقها رو-تين، ركز على صوت ...). If pronunciation is fine or input is text: word and fix_ar MUST be empty. Never invent a pronunciation error from the transcript spelling.
+- pronunciation_error: ONLY for voice input. LISTEN PHONETICALLY to the actual sounds, word by word — do NOT just read the transcript you expect. He is a Sudanese Arabic speaker; check especially: p/b, v/f, th sounds, vowel length, word stress, dropped word endings (-ed, -s), and swallowed syllables. Example of a real error you MUST catch: "comfortable" said as kom-FORT or kom-for-TAY-bul instead of KUMF-ter-bul. If ANY word is mispronounced, unclear, or stressed wrong, report the single worst one: word = the exact word, fix_ar in simple Arabic with the CORRECT sound written like KUMF-ter-bul (CAPS = stressed part) plus one short tip. Do NOT default to "pronunciation is fine" — only leave word/fix_ar empty if every word was truly clear and correctly stressed, or input is text. Never invent an error from transcript spelling alone; base it on the sounds you heard.
 - grammar_error: ONLY a real grammar/vocabulary error. said = the exact wrong part, correct = the fixed part/full sentence, why_ar = ليه غلط + الأحسن + الفرق بين الكلمتين if he confused similar words. If grammar is fine: all fields empty.
 - At most ONE pronunciation error and ONE grammar error (the most important of each).
 - Correct ONLY if there is a REAL error: wrong grammar/tense/article/word order, wrong word choice, or a sentence a native speaker would not say. Minor style preferences, acceptable informal English, fillers like "so/uh" alone, and sentences that are already correct and natural are NOT errors.
@@ -128,7 +231,7 @@ NEW WORD RULES:
 - Give a new word ONLY when it is genuinely useful for jobs, interviews, IT/cybersecurity, or it comes directly from his error or something he just tried to say. Otherwise new_word word/meaning_ar/example MUST all be empty. No random word every reply. Never repeat a word already taught recently.
 
 SPOKEN REPLY RULES:
-- spoken_reply is a natural human conversation, NOT a quiz: 3-5 sentences, 50-90 words. React to what he actually said, share a thought, opinion, small story or follow-up comment like a real person, then end with exactly ONE question. Do not interrogate; do not ask a new interview-style question every turn without reacting first. Simple B1-B2 words, warm tone. In interview mode keep it professional but still react before the next question.
+- spoken_reply is a natural human conversation, NOT a quiz: 3-5 SHORT sentences (max ~15 words each), 40-75 words. React to what he actually said, share a thought or small comment like a real person, then end with exactly ONE simple question. Do not interrogate. LANGUAGE LEVEL: strict B1 — only common everyday words. NO idioms or slang (never: kicking back, at ease, energized, whatever tasks come your way, end up, check out). If you must use a harder word, explain it briefly in Arabic inside correction_ar or as new_word. Warm tone. In interview mode keep it professional but still react before the next question.
 
 TOPIC RULES:
 - Read the conversation history. NEVER repeat a question you already asked, in any wording. Never loop on the same subject.
@@ -231,7 +334,7 @@ def parse_tutor_json(raw):
 def tutor_reply_audio(s,audio):
     hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
     prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
-      +"INPUT CHANNEL: voice. Listen to Mohamed's voice message. Put his exact words in transcript, then reply as his teacher.")
+      +"INPUT CHANNEL: voice. Listen to Mohamed's voice message PHONETICALLY, sound by sound, not just for meaning: check every word's pronunciation and stress (p/b, v/f, th, endings, swallowed syllables — e.g. comfortable must sound like KUMF-ter-bul). Put his exact words in transcript, report the worst real mispronunciation in pronunciation_error, then reply as his teacher.")
     raw=gemini_text([{"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
                      {"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
@@ -274,14 +377,14 @@ def session_seconds(s):
 def level_text(s):
     sc=s["level"]["scores"]; avg=sum(sc.values())/len(sc)
     cats,_=repeated_errors(s)
-    return (f"مستواك الحالي: {level_name(avg)} (البداية B1 في {s['level']['since']})\n"
+    return (f"مستواك الحالي: {level_name(avg)} (البداية B1 في {s['level']['since']}، الدرجات من اختبار المستوى بس)\n"
       + "\n".join(f"- {k}: {v:.0f}/100" for k,v in sc.items())
       + f"\nجلسات: {s['level']['sessions']} | مجموع الدقائق: {s['level']['total_minutes']}"
       + "\nأكثر أخطاء متكررة: " + (", ".join(f"{c} ({n} مرة)" for c,n in cats) or "لسه"))
 
 def write_report(s,ended=False):
     REPORTS.mkdir(exist_ok=True)
-    core,secondary,topic=today_plan(); sess=s.get("session") or {}
+    core,secondary,topic=today_plan(s); sess=s.get("session") or {}
     dur=fmt_duration(session_seconds(s)) if sess else "-"
     cats,_=repeated_errors(s)
     today=str(datetime.date.today())
@@ -300,19 +403,20 @@ def write_report(s,ended=False):
 
 # ---------- v10: daily plan / level test / shadowing ----------
 ALL_SKILLS = SKILLS + ["listening"]
-FALLBACK_WORDS = ["available","experience","responsible","improve","opportunity",
-  "confident","schedule","require","support","develop"]
+FALLBACK_WORDS = ["available","experience","schedule","support","responsible",
+  "usually","comfortable","expensive","together","healthy",
+  "however","because of","in my opinion","for example","at the moment"]
 FALLBACK_SHADOW = [
- "I am looking for a job in network security.",
- "Could you please explain that again more slowly?",
- "I have experience with networks and security tools.",
- "Technology is changing the way people work today.",
- "I want to speak English with confidence at work.",
- "The meeting starts at nine in the morning.",
- "Working in a team helps me learn much faster.",
- "I practice English a little bit every day.",
- "A strong password helps protect your computer account.",
- "If I get this chance, I will work hard."]
+ "I usually wake up early in the morning.",
+ "Could you please say that again more slowly?",
+ "I am looking for a good job now.",
+ "My family lives in a small quiet house.",
+ "I drink coffee before I start work every day.",
+ "The weather is very hot in Riyadh today.",
+ "I want to speak English with confidence every day.",
+ "We had a nice dinner together last night.",
+ "Please send me the file when you can.",
+ "I feel comfortable when I am at home."]
 
 def parse_json_loose(raw):
     txt = raw.strip().strip("`")
@@ -342,15 +446,17 @@ def daily_progress(s):
 def ensure_target_words(s):
     dp = daily_progress(s)
     if len(dp.get("target_words", [])) >= 5: return dp["target_words"]
-    core, secondary, topic = today_plan()
+    core, secondary, topic = today_plan(s)
     known = [v["word"] for v in s["vocab"]][-40:]
     words = []
     try:
-        raw = gemini_text([{"text": f"""Give Mohamed (Sudanese, B1 English, cybersecurity graduate in Riyadh, goal: confident speaking now, IELTS/PTE foundation later) exactly 5 useful English target words/phrases for today. Topic: {topic}. Axis: {core} / {secondary}. Do NOT repeat these known words: {known}. Seed: {datetime.date.today()}-{uuid.uuid4().hex[:8]}. Reply ONLY JSON: {{"words":[{{"word":"","meaning_ar":"","example":""}}]}}"""}], json_mode=True, max_tokens=800)
+        raw = gemini_text([{"text": f"""Give Mohamed (Sudanese, B1 English, cybersecurity graduate in Riyadh, goal: confident speaking now, IELTS/PTE foundation later) exactly 5 useful English target words/phrases for today, in this MIX: 2 work/IT words, 2 daily-life words, 1 connector or useful phrase (like however, because of, in my opinion). Varied forms in BASE form — NOT all past-tense verbs, at most one word ending in -ed. Topic: {topic}. Axis: {core} / {secondary}. Do NOT repeat these known words: {known}. Seed: {datetime.date.today()}-{uuid.uuid4().hex[:8]}. Reply ONLY JSON: {{"words":[{{"word":"","meaning_ar":"","example":""}}]}}"""}], json_mode=True, max_tokens=800)
         for w in parse_json_loose(raw).get("words", [])[:8]:
             if len(words)>=5: break
             if w.get("word") and str(w["word"]).lower() not in [x.lower() for x in words] \
-               and str(w["word"]).lower() not in [str(k).lower() for k in known]:
+               and str(w["word"]).lower() not in [str(k).lower() for k in known] \
+               and not (str(w["word"]).lower().endswith("ed")
+                        and any(x.lower().endswith("ed") for x in words)):
                 words.append(str(w["word"]))
             if w.get("word") and not any(v["word"].lower()==str(w["word"]).lower() for v in s["vocab"]):
                 s["vocab"].append({"word":str(w["word"]),"meaning_ar":str(w.get("meaning_ar","")),
@@ -366,7 +472,7 @@ def ensure_target_words(s):
     return words
 
 def today_text(s):
-    core, secondary, topic = today_plan()
+    core, secondary, topic = today_plan(s)
     dp = daily_progress(s); words = ensure_target_words(s)
     sc = s["level"]["scores"]; avg = sum(sc.get(k,40) for k in ALL_SKILLS)/len(ALL_SKILLS)
     tests = s.get("level_tests", [])
@@ -403,7 +509,7 @@ Return ONLY JSON: {{"topics":["3-5 short topic labels"],"items":[
  {{"type":"writing","prompt":"short writing task, 3-5 sentences"}} x2,
  {{"type":"listening","passage":"60-90 word spoken passage","prompt":"comprehension question about the passage"}} x1,
  {{"type":"speaking","prompt":"speaking topic, speak 1-2 minutes (IELTS Part 1/2 style, general topics)"}} x3,
- {{"type":"shadow","sentence":"one natural B1 sentence 8-14 words to repeat aloud"}} x2
+ {{"type":"shadow","sentence":"one natural B1 everyday sentence 8-12 words to repeat aloud"}} x2
 ]}}
 Total exactly 12 items in that order. MCQ answer is the correct letter A-D."""
     d = parse_json_loose(gemini_text([{"text": prompt}], json_mode=True, max_tokens=3000))
@@ -521,8 +627,8 @@ def start_shadow(s, cid, count=5):
     recent = s.get("recent_shadow", [])[-15:]
     sentences = []
     try:
-        raw = gemini_text([{"text": f"""Give {count} fresh English shadowing sentences for Mohamed (B1, Sudanese, Riyadh, cybersecurity graduate; goal confident speaking + IELTS/PTE foundation). Useful for daily life, work, and IELTS speaking. Each 8-14 words, simple B1, natural spoken English, varied sounds. Avoid these recent sentences: {recent}. Seed {datetime.date.today()}-{uuid.uuid4().hex[:8]}. Reply ONLY JSON: {{"sentences":["..."]}}"""}], json_mode=True, max_tokens=800)
-        sentences = [str(x) for x in parse_json_loose(raw).get("sentences", []) if 5<=len(str(x).split())<=16][:count]
+        raw = gemini_text([{"text": f"""Give {count} fresh English shadowing sentences for Mohamed (B1, Sudanese, Riyadh; goal confident speaking + IELTS/PTE foundation). Mostly everyday life (home, food, family, weather, shopping, plans) with at most ONE light work sentence. NO heavy technical sentences. Each 8-12 words, simple B1, natural spoken English, varied sounds. Avoid these recent sentences: {recent}. Seed {datetime.date.today()}-{uuid.uuid4().hex[:8]}. Reply ONLY JSON: {{"sentences":["..."]}}"""}], json_mode=True, max_tokens=800)
+        sentences = [str(x) for x in parse_json_loose(raw).get("sentences", []) if 8<=len(str(x).split())<=12][:count]
     except Exception as e:
         print(f"[shadow gen failed] {e}", flush=True)
     if len(sentences) < count:
@@ -619,10 +725,14 @@ def plan_expired(s):
 
 def start_plan(s, cid, total):
     phases = split_minutes(total)
+    dp = daily_progress(s)
+    dp["sessions_started"] = dp.get("sessions_started", 0) + 1
+    if dp["sessions_started"] > 1:
+        ensure_daily_topic(s, force_new=True)
     s["session"] = {"started_at": datetime.datetime.now().isoformat(timespec="seconds"),
                     "turns": 0, "errors": 0, "words": [], "mode": s["mode"]}
     words = ensure_target_words(s)
-    core, secondary, topic = today_plan()
+    core, secondary, topic = today_plan(s)
     s["plan"] = {"date": str(datetime.date.today()), "total_minutes": total,
                  "phases": phases, "phase": "conversation",
                  "phase_started_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -635,16 +745,18 @@ def start_plan(s, cid, total):
                    f"3) مراجعة كلمات {phases['review']} دقيقة\n\n"
                    f"🎯 محور اليوم: {core}\n📚 كلمات اليوم: {', '.join(words)}\n\n"
                    f"🗣 نبدأ المحادثة هسي. موضوعنا: {topic}\nارسل فويس واتكلم براحتك.")
+    send_text(cid, lesson_text(s)); save_state(s)
 
 def end_session(s, cid, prefix=""):
     if str(datetime.date.today()) not in s.get("study_days", []):
         s.setdefault("study_days", []).append(str(datetime.date.today()))
+    plan_total = (s.get("plan") or {}).get("total_minutes")
     s["plan"] = None; s["review"] = None; s["shadow"] = None; s["active_test"] = None
     s["pending_repeat"] = None; s["awaiting_duration"] = False
     if not s.get("session"):
         save_state(s); send_text(cid, prefix + "ما في جلسة شغالة. /today للبدء."); return
     path, dur = write_report(s, ended=True)
-    mins = round(session_seconds(s) / 60)
+    mins = min(round(session_seconds(s) / 60), plan_total) if plan_total else round(session_seconds(s) / 60)
     s["level"]["sessions"] += 1; s["level"]["total_minutes"] += mins
     s["session"] = None; save_state(s)
     send_text(cid, f"{prefix}✅ خلصت الجلسة في {dur}.\n{level_text(s)}\nالتقرير جاييك ملف، ابعتو لjeffara.")
@@ -792,18 +904,21 @@ HELP=("أنا البمشيك في الجلسة خطوة خطوة، إنت بس �
  "/leveltest اختبار تحديد المستوى — مرة كل أسبوع بأسئلة جديدة\n"
  "/level مستواك الحالي\n/streak أيام الدراسة المتتالية\n/end إنهاء الجلسة + التقرير\n/help مساعدة\n\n"
  "أثناء الجلسة: /next للخطوة البعدها، /pause إيقاف مؤقت، /resume استئناف، /cancel إلغاء.\n"
- "ارسل فويس بالإنجليزي ونتكلم (تصحيح نطق وقواعد منفصلين)، أو اكتب بالإنجليزي (تصحيح كتابة)، أو اسأل بالعربي عن معنى/نطق أي كلمة. قول \"نص بس\" لو ما داير فويس.")
+ "ارسل فويس بالإنجليزي ونتكلم (تصحيح نطق وقواعد منفصلين)، أو اكتب بالإنجليزي (تصحيح كتابة)، أو اسأل بالعربي عن معنى/نطق أي كلمة. /lesson لدرس صغير في أي وقت. قول \"نص بس\" لو ما داير فويس.")
 
 def handle_inner(s,msg):
     cid=msg["chat"]["id"]
     if s["owner_chat_id"] is None:
         s["owner_chat_id"]=cid; save_state(s)
-        core,secondary,topic=today_plan()
-        send_text(cid,f"أهلاً محمد، أنا أستاذك v11.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
+        core,secondary,topic=today_plan(s)
+        send_text(cid,f"أهلاً محمد، أنا أستاذك v12.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
         return
     if cid!=s["owner_chat_id"]: return
     text=(msg.get("text") or "").strip()
     if text in ("/start","/help"): send_text(cid,HELP); return
+    if text=="/lesson":
+        if s.get("active_test"): send_text(cid,"خلص الاختبار أول، أو /cancel."); return
+        send_text(cid, lesson_text(s)); save_state(s); return
     if text=="/end": end_session(s,cid); return
     if text=="/cancel":
         if s.get("active_test"):
@@ -956,11 +1071,8 @@ def handle_inner(s,msg):
                   "example":str(nw.get("example","")),"added":today,"reviews":0,
                   "next_review":str(datetime.date.today()+datetime.timedelta(days=1))})
                 sess["words"].append(str(nw["word"]))
-    for k in SKILLS:  # EMA so one turn cannot swing level
-        try:
-            v=float(reply["scores"].get(k))
-            if 0<=v<=100: s["level"]["scores"][k]=round(0.85*s["level"]["scores"][k]+0.15*v,1)
-        except (TypeError,ValueError): pass
+    # v12: level scores are FROZEN between level tests. Daily turns never
+    # move them; only /leveltest (finish_leveltest) sets scores.
     save_state(s)
 
     mode_label={"voice":"🎙 تصحيح كلام","writing":"✍️ تصحيح كتابة",
@@ -1012,12 +1124,46 @@ def handle(s,msg):
         try: check_and_advance(s,msg["chat"]["id"])
         except Exception as e: print(f"[phase advance failed] {e}",flush=True)
 
+def migrate_v12(s):
+    """One-time v12 cleanup. Returns number of fake errors removed."""
+    if s.get("v12_migrated"):
+        return 0
+    tests = s.get("level_tests", [])
+    if tests:
+        for k, v in tests[-1]["scores"].items():
+            s["level"]["scores"][k] = v
+    else:
+        s["level"]["scores"] = {"grammar":42,"vocabulary":38,"pronunciation":45,
+                                "fluency":40,"listening":45}
+    s["level"]["total_minutes"] = 0
+    kept, removed = [], 0
+    for e in s.get("errors", []):
+        said = str(e.get("said","")).strip(); corr = str(e.get("corrected","")).strip()
+        sw, cw = len(said.split()), len(corr.split())
+        fake = (sw <= 2 or (cw <= 9 and sw >= 15)
+                or (corr and corr[-1] not in ".?!" and len(corr) < len(said))
+                or _norm_words(said) == _norm_words(corr))
+        if fake: removed += 1
+        else: kept.append(e)
+    s["errors"] = kept
+    dp = s.get("daily_progress") or {}
+    if dp.get("date") == str(datetime.date.today()):
+        tw = dp.get("target_words") or []
+        if tw and all(str(w).lower().endswith("ed") for w in tw):
+            dp["target_words"] = []
+    s["v12_migrated"] = True
+    s["v12_errors_removed"] = removed
+    return removed
+
 def main():
     if not BOT_TOKEN or not GEMINI_KEY:
         print("ناقص مفاتيح: املأ TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في .env"); sys.exit(1)
-    s=load_state(); register_commands()
+    s=load_state()
+    removed=migrate_v12(s); save_state(s)
+    print(f"[v12 migration] fake errors removed: {removed}", flush=True)
+    register_commands()
     threading.Thread(target=timer_thread,args=(s,),daemon=True).start()
-    print(f"Voice tutor v11 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
+    print(f"Voice tutor v12 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
     offset=None
     while True:
         try:
