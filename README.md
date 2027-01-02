@@ -103,6 +103,10 @@ Built iteratively from daily use — each version came from real feedback during
 - **v8** — `/streak`: consecutive study days, recorded when a session ends with `/end`.
 - **v9** — Correction quality: correct only real errors (no invented corrections, full meaning preserved), useful new words only (no random word per reply), natural 3-5 sentence spoken replies, topic variety with no repeated questions, writing vs voice vs Arabic-question input modes, readable session report with duration capped at 3 hours.
 - **v10** — Weekly `/leveltest` (12 fresh items: grammar/vocab MCQ, writing, listening, speaking, shadowing; per-skill scores incl. listening, CEFR estimate, week-over-week comparison), `/shadow` pronunciation rounds with per-sentence scoring, `/today` daily plan (25 min conversation + 10 shadowing + 10 word review with live checkboxes), structured correction explanations (why -> better -> word differences).
+- **v11** — Automatic timed `/today` phases (conversation → shadowing → review → report), repeat-the-correction by voice, and separate pronunciation and grammar errors.
+- **v12** — Fresh daily topics, short mini-lessons, level scores frozen between weekly tests, and more natural B1 conversation.
+- **v13** — Strict repeat comparison, so a different sentence is not accepted as a correct repeat; pronunciation feedback shows how the word was said versus the correct CAPS-stress form.
+- **v14** — Chat memory for recent messages, reply-to-old-message context for text and voice, a non-blocking repeat queue, `/memory`, and stronger Gemini retry handling.
 
 ## Roadmap
 

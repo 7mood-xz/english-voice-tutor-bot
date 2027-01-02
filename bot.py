@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v13 — standalone Telegram bot.
+Mohamed's English voice tutor v14 — standalone Telegram bot.
 Flow: voice -> Gemini audio transcription -> Gemini LLM tutor -> Edge TTS -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
@@ -124,7 +124,8 @@ def default_state():
       "plan":None,"awaiting_duration":False,"pending_repeat":None,"review":None,
       "recent_session_topics":[],"last_lesson":None,"v12_migrated":False,
       "active_test":None,"shadow":None,"daily_progress":None,"study_days":[],
-      "level_tests":[],"recent_topics":[],"turns_on_topic":0,"recent_shadow":[]}
+      "level_tests":[],"recent_topics":[],"turns_on_topic":0,"recent_shadow":[],
+      "chat_memory":[],"pending_repeat_queue":[]}
 
 def load_state():
     s = default_state()
@@ -286,12 +287,54 @@ def http_multipart(url,fields,file_field,filename,data,headers=None,timeout=90):
     for k,v in (headers or {}).items(): req.add_header(k,v)
     with urllib.request.urlopen(req,timeout=timeout) as r: return json.loads(r.read().decode())
 
-def send_text(cid,text): http_json(f"{TG}/sendMessage",{"chat_id":cid,"text":text[:4000]})
+def send_text(cid,text):
+    r=http_json(f"{TG}/sendMessage",{"chat_id":cid,"text":text[:4000]})
+    return ((r.get("result") or {}).get("message_id"))
 def send_voice(cid,mp3): http_multipart(f"{TG}/sendVoice",{"chat_id":str(cid)},"voice","reply.mp3",mp3.read_bytes())
 def send_doc(cid,path): http_multipart(f"{TG}/sendDocument",{"chat_id":str(cid)},"document",path.name,path.read_bytes())
 def download_voice(fid):
     fp=http_json(f"{TG}/getFile",{"file_id":fid})["result"]["file_path"]
     with urllib.request.urlopen(f"{TG_FILE}/{fp}",timeout=180) as r: return r.read()
+
+def remember_chat(s, role, content, message_id=None, kind="text"):
+    content=(content or "").strip()
+    if not content: return
+    item={"message_id":message_id,"role":role,"kind":kind,
+          "content":content[:2000],"date":str(datetime.date.today())}
+    memory=s.setdefault("chat_memory",[])
+    if message_id and any(m.get("message_id")==message_id and m.get("role")==role for m in memory):
+        return
+    memory.append(item)
+    s["chat_memory"]=memory[-200:]
+
+def chat_memory_text(s, limit=30):
+    items=s.get("chat_memory") or []
+    if items:
+        return "\n".join(f"{m.get('role','user')} ({m.get('kind','text')}): {m.get('content','')}" for m in items[-limit:])
+    return "\n".join(f"{m['role']}: {m['content']}" for m in s.get("history",[])[-limit:])
+
+def replied_message_context(s,msg):
+    """Return (context_text, replied_audio_bytes_or_None).
+    Telegram includes reply_to_message in the update, so replying to an old
+    voice/text lets the bot hear/read that exact old message again."""
+    old=msg.get("reply_to_message") or {}
+    if not old: return "",None
+    old_id=old.get("message_id")
+    sender=(old.get("from") or {})
+    role="assistant" if sender.get("is_bot") else "user"
+    if "voice" in old or "audio" in old:
+        media=old.get("voice") or old.get("audio") or {}
+        try:
+            audio=download_voice(media["file_id"])
+        except Exception as e:
+            return f"Mohamed replied to an old voice message (id {old_id}), but it could not be downloaded: {e}",None
+        return (f"Mohamed replied to an OLD {role} voice message (id {old_id}). "
+                "Listen to that old voice again carefully and use it as the main context for his current message."),audio
+    old_text=(old.get("text") or old.get("caption") or "").strip()
+    if old_text:
+        remember_chat(s,role,old_text,old_id,"text")
+        return f"Mohamed replied to an OLD {role} message (id {old_id}):\n{old_text}",None
+    return f"Mohamed replied to an old message (id {old_id}) with no readable text or voice.",None
 
 GEMINI_URL="https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -302,13 +345,13 @@ def gemini_text(parts,json_mode=False,system=None,max_tokens=900):
     if json_mode: payload["generationConfig"]["responseMimeType"]="application/json"
     if system: payload["systemInstruction"]={"parts":[{"text":system}]}
     t0=time.time()
-    for attempt in range(3):
+    for attempt in range(6):
         try:
             r=http_json(GEMINI_URL.format(model=GEMINI_MODEL),payload,
                 headers={"x-goog-api-key":GEMINI_KEY},timeout=60); break
         except urllib.error.HTTPError as e:
-            if e.code not in (429,500,503) or attempt==2: raise
-            print(f"[gemini {e.code} retry]",flush=True); time.sleep(1.5*(attempt+1))
+            if e.code not in (429,500,503) or attempt==5: raise
+            print(f"[gemini {e.code} retry]",flush=True); time.sleep(min(20, 2**(attempt+1)))
     print(f"[gemini {time.time()-t0:.1f}s]",flush=True)
     cands=r.get("candidates") or []
     if not cands: raise RuntimeError(f"Gemini empty response: {str(r)[:200]}")
@@ -344,17 +387,19 @@ def parse_tutor_json(raw):
                 "pronunciation_error":{},"grammar_error":{},
                 "new_word":{},"scores":{}}
 
-def tutor_reply_audio(s,audio):
-    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
-    prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+def tutor_reply_audio(s,audio,extra_context=""):
+    hist=chat_memory_text(s,30)
+    prompt=((f"Chat memory (recent messages, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+      +((extra_context+"\n\n") if extra_context else "")
       +"INPUT CHANNEL: voice. Listen to Mohamed's voice message PHONETICALLY, sound by sound, not just for meaning: check every word's pronunciation and stress (p/b, v/f, th, endings, swallowed syllables — e.g. comfortable must sound like KUMF-ter-bul). Put his exact words in transcript, report the worst real mispronunciation in pronunciation_error with word, said_as (how he said it, phonetically), correct_pron (CAPS-stress, e.g. KUMF-ter-bul) and fix_ar all filled, then reply as his teacher.")
     raw=gemini_text([{"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
                      {"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
 
-def tutor_reply(s,user_text):
-    hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
-    prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+def tutor_reply(s,user_text,extra_context=""):
+    hist=chat_memory_text(s,30)
+    prompt=((f"Chat memory (recent messages, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
+      +((extra_context+"\n\n") if extra_context else "")
       +f"INPUT CHANNEL: text. Detect intent: English text = correct writing; Arabic question about English = explain; explicit request for both = both.\nMohamed writes: {user_text}")
     raw=gemini_text([{"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
@@ -765,7 +810,7 @@ def end_session(s, cid, prefix=""):
         s.setdefault("study_days", []).append(str(datetime.date.today()))
     plan_total = (s.get("plan") or {}).get("total_minutes")
     s["plan"] = None; s["review"] = None; s["shadow"] = None; s["active_test"] = None
-    s["pending_repeat"] = None; s["awaiting_duration"] = False
+    s["pending_repeat"] = None; s["pending_repeat_queue"] = []; s["awaiting_duration"] = False
     if not s.get("session"):
         save_state(s); send_text(cid, prefix + "ما في جلسة شغالة. /today للبدء."); return
     path, dur = write_report(s, ended=True)
@@ -780,7 +825,7 @@ def advance_phase(s, cid):
     if not plan: return
     phase = plan["phase"]
     plan["paused"] = False; plan["paused_at"] = None
-    s["pending_repeat"] = None
+    s["pending_repeat"] = None; s["pending_repeat_queue"] = []
     if phase == "conversation":
         plan["phase"] = "shadow"
         plan["phase_started_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -870,42 +915,82 @@ def handle_review_answer(s, cid, msg, text):
         save_state(s); present_review(s, cid)
 
 # ----- repeat-the-correction -----
+def repeat_queue(s):
+    """Non-blocking queue: a correction never hijacks the conversation."""
+    q=s.setdefault("pending_repeat_queue",[])
+    old=s.get("pending_repeat")
+    if old and old not in q:
+        q.insert(0,old)
+    s["pending_repeat"]=q[0] if q else None
+    return q
+
+def queue_repeat(s,item):
+    q=repeat_queue(s)
+    if not any(x.get("sentence")==item.get("sentence") for x in q):
+        q.append(item)
+    del q[:-3]  # keep at most 3 waiting repeats
+    s["pending_repeat"]=q[0] if q else None
+    return q
+
+def pop_repeat(s):
+    q=repeat_queue(s)
+    done=q.pop(0) if q else None
+    s["pending_repeat"]=q[0] if q else None
+    return done,q
+
 def handle_pending_repeat(s, cid, msg, text):
-    """Returns True if the message was consumed as a repeat attempt."""
-    pr = s.get("pending_repeat")
-    if not pr: return False
+    """Consume only a clear repeat attempt.
+
+    Replying to an old message, writing text, or answering the tutor's
+    question by voice must flow normally. The repeat stays queued and is
+    reminded after the normal reply, so the chat never gets tangled.
+    """
+    q=repeat_queue(s)
+    if not q: return False
+    pr=q[0]
+    if msg.get("reply_to_message"):
+        for item in q: item["resume"]=""
+        save_state(s); return False
     if "voice" not in msg:
-        # he ignored it and moved on in text: remind once, then let it go
-        if pr.get("reminders", 0) < 1 and text and not text.startswith("/"):
-            pr["reminders"] = pr.get("reminders", 0) + 1; save_state(s)
-            send_text(cid, f"🔁 قبل ما نكمل، كرر دي فويس مرة واحدة:\n\"{pr['sentence']}\"")
-            return True
-        s["pending_repeat"] = None; save_state(s); return False
+        for item in q: item["resume"]=""
+        save_state(s); return False
     said = transcribe(download_voice(msg["voice"]["file_id"])).strip()
     if not said:
         send_text(cid, "ما سمعتك كويس، كرر فويس تاني."); return True
-    # v13 STRICT check: actually compare his repeat to the target.
-    # A different sentence is NEVER accepted as a correct repeat.
     if pr.get("kind") == "pronunciation":
         _tw=_norm_words(pr["sentence"])
         matched = bool(_tw) and all(w in _norm_words(said) for w in _tw)
+        # A longer sentence without the target word is conversation, not a repeat.
+        if not matched and len(_norm_words(said)) > 3:
+            for item in q: item["resume"]=""
+            save_state(s); return False
     else:
-        matched = word_overlap(said, pr["sentence"]) >= 0.7
+        overlap=word_overlap(said, pr["sentence"])
+        matched = overlap >= 0.7
+        # Clearly answering the question / saying something else: normal flow.
+        if overlap < 0.35:
+            for item in q: item["resume"]=""
+            save_state(s); return False
     resume = pr.get("resume", "")
     if matched:
-        s["pending_repeat"] = None; save_state(s)
-        send_text(cid, "✅ كدا اترسخت. نكمل محادثتنا." + (f"\n💬 {resume}" if resume else ""))
-        if resume: send_tts(cid, resume)
+        _done,q=pop_repeat(s); save_state(s)
+        if q:
+            send_text(cid, f"✅ كدا اترسخت. لسه عندك تكرار واحد:\n\"{q[0]['sentence']}\"")
+            send_tts(cid, q[0]["sentence"])
+        else:
+            send_text(cid, "✅ كدا اترسخت. نكمل محادثتنا." + (f"\n💬 {resume}" if resume else ""))
+            if resume: send_tts(cid, resume)
         return True
     if pr.get("reminders", 0) >= 1:
-        # second mismatch: move on WITHOUT claiming he got it right
-        s["pending_repeat"] = None; save_state(s)
+        _done,q=pop_repeat(s); save_state(s)
         send_text(cid, f"تمام، دي مختلفة عن المطلوب. الصح كان:\n\"{pr['sentence']}\"\nنكمل محادثتنا."
-                  + (f"\n💬 {resume}" if resume else ""))
-        if resume: send_tts(cid, resume)
+                  + (f"\n💬 {resume}" if resume and not q else "")
+                  + (f"\n🔁 التكرار البعدو:\n\"{q[0]['sentence']}\"" if q else ""))
+        if q: send_tts(cid, q[0]["sentence"])
+        elif resume: send_tts(cid, resume)
         return True
     pr["reminders"] = pr.get("reminders", 0) + 1; save_state(s)
-    send_text(cid, f"دي جملة مختلفة. كرر دي زي ما هي فويس:\n\"{pr['sentence']}\"")
+    send_text(cid, f"قريب، لكن دي مختلفة. كرر دي زي ما هي فويس:\n\"{pr['sentence']}\"")
     send_tts(cid, pr["sentence"])
     return True
 
@@ -928,16 +1013,16 @@ def register_commands():
 HELP=("أنا البمشيك في الجلسة خطوة خطوة، إنت بس ابدأ:\n"
  "/today بداية جلسة اليوم — بسألك كم دقيقة، وبقسمها محادثة + shadowing + مراجعة وبنقلك تلقائياً\n"
  "/leveltest اختبار تحديد المستوى — مرة كل أسبوع بأسئلة جديدة\n"
- "/level مستواك الحالي\n/streak أيام الدراسة المتتالية\n/end إنهاء الجلسة + التقرير\n/help مساعدة\n\n"
+ "/level مستواك الحالي\n/memory آخر رسائل محفوظة في ذاكرة الشات\n/streak أيام الدراسة المتتالية\n/end إنهاء الجلسة + التقرير\n/help مساعدة\n\n"
  "أثناء الجلسة: /next للخطوة البعدها، /pause إيقاف مؤقت، /resume استئناف، /cancel إلغاء.\n"
- "ارسل فويس بالإنجليزي ونتكلم (تصحيح نطق وقواعد منفصلين)، أو اكتب بالإنجليزي (تصحيح كتابة)، أو اسأل بالعربي عن معنى/نطق أي كلمة. /lesson لدرس صغير في أي وقت. قول \"نص بس\" لو ما داير فويس.")
+ "ارسل فويس بالإنجليزي ونتكلم (تصحيح نطق وقواعد منفصلين)، أو اكتب بالإنجليزي (تصحيح كتابة)، أو اسأل بالعربي عن معنى/نطق أي كلمة. /lesson لدرس صغير في أي وقت. قول \"نص بس\" لو ما داير فويس.\nلو رديت Reply على أي رسالة قديمة، صوت أو نص، حسمعها/أقراها تاني وأجاوبك عليها من ذاكرة الشات.")
 
 def handle_inner(s,msg):
     cid=msg["chat"]["id"]
     if s["owner_chat_id"] is None:
         s["owner_chat_id"]=cid; save_state(s)
         core,secondary,topic=today_plan(s)
-        send_text(cid,f"أهلاً محمد، أنا أستاذك v13.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
+        send_text(cid,f"أهلاً محمد، أنا أستاذك v14.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
         return
     if cid!=s["owner_chat_id"]: return
     text=(msg.get("text") or "").strip()
@@ -951,7 +1036,7 @@ def handle_inner(s,msg):
             s["active_test"]=None; save_state(s); send_text(cid,"اتلغى الاختبار. /today لخطة اليوم."); return
         if (s.get("plan") or {}).get("phase") in ("shadow","review"):
             advance_phase(s,cid); return
-        s["shadow"]=None; s["review"]=None; s["pending_repeat"]=None
+        s["shadow"]=None; s["review"]=None; s["pending_repeat"]=None; s["pending_repeat_queue"]=[]
         s["awaiting_duration"]=False; save_state(s)
         send_text(cid,"اتلغى. /today لخطة اليوم."); return
     if text=="/next":
@@ -1006,6 +1091,15 @@ def handle_inner(s,msg):
             start_plan(s,cid,int(digits)); return
         s["awaiting_duration"]=True; save_state(s)
         send_text(cid,"📅 جلسة الليلة كم دقيقة؟ 45 ولا 60 ولا 90؟\nأو اكتب أي عدد دقائق، وأنا بقسمها وبمشيك خطوة خطوة."); return
+    if text=="/memory":
+        items=(s.get("chat_memory") or [])[-10:]
+        if not items:
+            send_text(cid,"ذاكرة الشات فاضية لسه. ابعت فويس أو رد Reply على رسالة قديمة."); return
+        lines=["🧠 آخر رسائل في ذاكرة الشات:"]
+        for m in items:
+            who="إنت" if m.get("role")=="user" else "أنا"
+            lines.append(f"- {who} ({m.get('kind','text')}): {str(m.get('content',''))[:180]}")
+        send_text(cid,"\n".join(lines)); return
     if text=="/level": send_text(cid,level_text(s)); return
     if text=="/errors":
         cats,_=repeated_errors(s,10)
@@ -1027,7 +1121,7 @@ def handle_inner(s,msg):
     if text=="/reset":
         s["history"]=[]; s["recent_topics"]=[]; s["turns_on_topic"]=0
         s["active_test"]=None; s["shadow"]=None; s["review"]=None
-        s["pending_repeat"]=None; s["awaiting_duration"]=False
+        s["pending_repeat"]=None; s["pending_repeat_queue"]=[]; s["awaiting_duration"]=False
         save_state(s); send_text(cid,"محادثة جديدة. تقدمك محفوظ. ارسل فويس."); return
     if text=="/report":
         path,dur=write_report(s); send_doc(cid,path); return
@@ -1037,17 +1131,35 @@ def handle_inner(s,msg):
     if text.startswith("/"): send_text(cid,HELP); return
 
     sess=ensure_session(s)
+    reply_context,replied_audio=replied_message_context(s,msg)
     if "voice" in msg:
-        reply=tutor_reply_audio(s,download_voice(msg["voice"]["file_id"]))
+        current_audio=download_voice(msg["voice"]["file_id"])
+        if replied_audio:
+            old_transcript=transcribe(replied_audio).strip()
+            remember_chat(s,"user",old_transcript,(msg.get("reply_to_message") or {}).get("message_id"),"voice")
+            reply_context += f"\nOld voice transcript: {old_transcript}"
+        reply=tutor_reply_audio(s,current_audio,reply_context)
         user_text=reply.get("transcript","")
         if not user_text: send_text(cid,"ما سمعتك كويس، ارسل الفويس تاني."); return
+        remember_chat(s,"user",user_text,msg.get("message_id"),"voice")
+    elif replied_audio:
+        # Current message is text/a mention replying to an old voice:
+        # listen to the old voice again, with his current text as instruction.
+        instruction=text or "Listen to this old voice message again and correct it."
+        reply=tutor_reply_audio(s,replied_audio,
+            reply_context+f"\nMohamed's current instruction about that old voice: {instruction}")
+        user_text=reply.get("transcript","") or instruction
+        remember_chat(s,"user",user_text,(msg.get("reply_to_message") or {}).get("message_id"),"voice")
+        if text: remember_chat(s,"user",text,msg.get("message_id"),"text")
     elif text:
-        user_text=text; reply=tutor_reply(s,user_text)
-    else: send_text(cid,"ارسل فويس نوت بالإنجليزي."); return
+        user_text=text; reply=tutor_reply(s,user_text,reply_context)
+        remember_chat(s,"user",user_text,msg.get("message_id"),"text")
+    else: send_text(cid,"ارسل فويس نوت بالإنجليزي، أو رد Reply على رسالة قديمة."); return
     spoken=reply["spoken_reply"] or "Good. Tell me more about your day."
     sess["turns"]+=1; daily_progress(s)["conversation_turns"]+=1
     s["history"]=(s["history"]+[{"role":"user","content":user_text},
-                                {"role":"assistant","content":spoken}])[-40:]
+                                {"role":"assistant","content":spoken}])[-80:]
+    remember_chat(s,"assistant",spoken,None,"text")
     topic_label=(reply.get("topic") or "").strip().lower()
     if topic_label:
         prev=(s.get("recent_topics") or [None])[-1]
@@ -1141,16 +1253,21 @@ def handle_inner(s,msg):
         repeat_sentence=reply["corrected_sentence"]
     elif has_pron and str(pron.get('word','')).strip():
         repeat_sentence=str(pron['word']).strip(); repeat_kind="pronunciation"
+    queued=repeat_queue(s)
     if repeat_sentence:
-        s["pending_repeat"]={"sentence":repeat_sentence,"kind":repeat_kind,
-                             "reminders":0,"resume":spoken}
+        queued=queue_repeat(s,{"sentence":repeat_sentence,"kind":repeat_kind,
+                             "reminders":0,"resume":spoken})
         save_state(s)
-        if repeat_kind=="pronunciation":
-            _cp=str(pron.get('correct_pron','')).strip() or pron_guide(repeat_sentence)
-            lines.append(f"🔁 كرر الكلمة دي فويس مرة واحدة بالنطق الصح"
-                         + (f" ({_cp})" if _cp else "") + f":\n\"{repeat_sentence}\"")
+    if queued:
+        first=queued[0]
+        if first.get("kind")=="pronunciation":
+            _cp=pron_guide(first["sentence"])
+            lines.append(f"🔁 بعد ردك، كرر الكلمة دي فويس مرة واحدة بالنطق الصح"
+                         + (f" ({_cp})" if _cp else "") + f":\n\"{first['sentence']}\"")
         else:
-            lines.append(f"🔁 كرر الجملة الصح فويس مرة واحدة قبل ما نكمل:\n\"{repeat_sentence}\"")
+            lines.append(f"🔁 بعد ردك، كرر الجملة الصح فويس مرة واحدة:\n\"{first['sentence']}\"")
+        if len(queued)>1:
+            lines.append(f"عندك {len(queued)} تكرارات منتظرة، بنمشي واحد واحد.")
     send_text(cid,"\n\n".join(lines))  # text first, voice after
     if reply.get("text_only"): return
     jobs=[(spoken,VOICE_EN)]
@@ -1210,7 +1327,7 @@ def main():
     print(f"[v12 migration] fake errors removed: {removed}", flush=True)
     register_commands()
     threading.Thread(target=timer_thread,args=(s,),daemon=True).start()
-    print(f"Voice tutor v13 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
+    print(f"Voice tutor v14 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
     offset=None
     while True:
         try:
