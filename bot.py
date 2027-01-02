@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Mohamed's English voice tutor v12 — standalone Telegram bot.
+Mohamed's English voice tutor v13 — standalone Telegram bot.
 Flow: voice -> Gemini audio transcription -> Gemini LLM tutor -> Edge TTS -> Telegram.
 Adds: error memory, daily vocab, level tracking, daily axes/topics,
 session timer + auto report, interview mode, EN/AR TTS voices.
@@ -197,6 +197,19 @@ def lesson_text(s, save=True):
     return (f"📌 درس صغير: {lesson['title']}\n{lesson['rule_ar']}\n{ex}\n"
             f"حاول تستعملها في كلامك هسي، واكتبها في كراسك.")
 
+PRON_GUIDE = {
+ "comfortable":"KUMF-ter-bul","usually":"YOO-zhoo-uh-lee","vegetable":"VEJ-tuh-bul",
+ "temperature":"TEM-pruh-cher","environment":"en-VY-ruh-ment","development":"de-VEL-up-ment",
+ "experience":"ik-SPEER-ee-uhns","especially":"es-PESH-uh-lee","actually":"AK-choo-uh-lee",
+ "probably":"PROB-uh-blee","interesting":"IN-truh-sting","different":"DIF-ruhnt",
+ "business":"BIZ-ness","people":"PEE-pul","very":"VER-ee","think":"thingk",
+ "work":"werk","word":"werd","world":"werld","schedule":"SKEJ-ool",
+ "security":"se-KYOOR-uh-tee","network":"NET-werk","interview":"IN-ter-vyoo",
+ "available":"uh-VAY-luh-bul","important":"im-POR-tuhnt",
+}
+def pron_guide(word):
+    return PRON_GUIDE.get(str(word or "").strip().lower().strip(".,!?"), "")
+
 def system_prompt(s):
     core, secondary, topic = today_plan(s)
     cats, recent = repeated_errors(s)
@@ -219,7 +232,7 @@ Today target words (naturally create chances for him to use them, praise when he
 Today mini-lesson (create a natural chance for him to USE it in this conversation, praise correct use): {dp.get("lesson","none yet") if dp.get("date")==str(datetime.date.today()) else "none yet"} — {dp.get("lesson_rule","") if dp.get("date")==str(datetime.date.today()) else ""}
 
 CORRECTION RULES (strict) — SEPARATE the two kinds, Mohamed must always know which kind of error he made:
-- pronunciation_error: ONLY for voice input. LISTEN PHONETICALLY to the actual sounds, word by word — do NOT just read the transcript you expect. He is a Sudanese Arabic speaker; check especially: p/b, v/f, th sounds, vowel length, word stress, dropped word endings (-ed, -s), and swallowed syllables. Example of a real error you MUST catch: "comfortable" said as kom-FORT or kom-for-TAY-bul instead of KUMF-ter-bul. If ANY word is mispronounced, unclear, or stressed wrong, report the single worst one: word = the exact word, fix_ar in simple Arabic with the CORRECT sound written like KUMF-ter-bul (CAPS = stressed part) plus one short tip. Do NOT default to "pronunciation is fine" — only leave word/fix_ar empty if every word was truly clear and correctly stressed, or input is text. Never invent an error from transcript spelling alone; base it on the sounds you heard.
+- pronunciation_error: ONLY for voice input. LISTEN PHONETICALLY to the actual sounds, word by word — do NOT just read the transcript you expect. He is a Sudanese Arabic speaker; check especially: p/b, v/f, th sounds, vowel length, word stress, dropped word endings (-ed, -s), and swallowed syllables. Example of a real error you MUST catch: "comfortable" said as kom-FORT or kom-for-TAY-bul instead of KUMF-ter-bul. If ANY word is mispronounced, unclear, or stressed wrong, report the single worst one with ALL FOUR fields filled, never empty: word = the exact word; said_as = how he actually pronounced it, written phonetically like kom-for-TAY-bul (what YOU heard, not the spelling); correct_pron = the CORRECT pronunciation in CAPS-stress transliteration, e.g. comfortable = KUMF-ter-bul (CAPS = stressed part) — MANDATORY, a pronunciation correction without correct_pron is invalid; fix_ar in simple Arabic naming both: you said it like <said_as>, the correct way is <correct_pron>, plus one short tip. Do NOT default to "pronunciation is fine" — only leave word/fix_ar empty if every word was truly clear and correctly stressed, or input is text. Never invent an error from transcript spelling alone; base it on the sounds you heard.
 - grammar_error: ONLY a real grammar/vocabulary error. said = the exact wrong part, correct = the fixed part/full sentence, why_ar = ليه غلط + الأحسن + الفرق بين الكلمتين if he confused similar words. If grammar is fine: all fields empty.
 - At most ONE pronunciation error and ONE grammar error (the most important of each).
 - Correct ONLY if there is a REAL error: wrong grammar/tense/article/word order, wrong word choice, or a sentence a native speaker would not say. Minor style preferences, acceptable informal English, fillers like "so/uh" alone, and sentences that are already correct and natural are NOT errors.
@@ -251,7 +264,7 @@ Reply ONLY valid JSON:
 "topic":"<2-4 words>","spoken_reply":"<50-90 words, 3-5 sentences, ends with one question>",
 "corrected_sentence":"<full corrected sentence, or empty if correct>","correction_ar":"<Arabic reason, or empty>",
 "error_category":"tense|articles|word_order|vocabulary|pronunciation|fillers|grammar|question|none",
-"pronunciation_error":{{"word":"","fix_ar":""}},
+"pronunciation_error":{{"word":"","said_as":"","correct_pron":"","fix_ar":""}},
 "grammar_error":{{"said":"","correct":"","why_ar":""}},
 "new_word":{{"word":"","meaning_ar":"","example":""}},
 "scores":{{"grammar":0,"vocabulary":0,"pronunciation":0,"fluency":0}}}}"""
@@ -334,7 +347,7 @@ def parse_tutor_json(raw):
 def tutor_reply_audio(s,audio):
     hist="\n".join(f"{m['role']}: {m['content']}" for m in s["history"][-20:])
     prompt=((f"Conversation so far (last 10 turns, do not repeat any question already asked):\n{hist}\n\n" if hist else "")
-      +"INPUT CHANNEL: voice. Listen to Mohamed's voice message PHONETICALLY, sound by sound, not just for meaning: check every word's pronunciation and stress (p/b, v/f, th, endings, swallowed syllables — e.g. comfortable must sound like KUMF-ter-bul). Put his exact words in transcript, report the worst real mispronunciation in pronunciation_error, then reply as his teacher.")
+      +"INPUT CHANNEL: voice. Listen to Mohamed's voice message PHONETICALLY, sound by sound, not just for meaning: check every word's pronunciation and stress (p/b, v/f, th, endings, swallowed syllables — e.g. comfortable must sound like KUMF-ter-bul). Put his exact words in transcript, report the worst real mispronunciation in pronunciation_error with word, said_as (how he said it, phonetically), correct_pron (CAPS-stress, e.g. KUMF-ter-bul) and fix_ar all filled, then reply as his teacher.")
     raw=gemini_text([{"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
                      {"text":prompt}],json_mode=True,system=system_prompt(s))
     return parse_tutor_json(raw)
@@ -655,7 +668,7 @@ def handle_shadow_answer(s, cid, msg):
 Target sentence: "{target}"
 Listen to his audio. Compare pronunciation, word accuracy, rhythm/stress.
 Scoring rubric: 90-100 near-native, 75-89 clear with small errors, 55-74 understandable with clear errors, below 55 hard to understand. Score MUST match your feedback: never give a low score while saying there are no clear errors, and never a high score with major errors.
-Reply ONLY JSON: {{"transcript":"what he actually said","score":0,"fix_ar":"simple Arabic, 1-2 sentences: name the EXACT word and sound to fix, e.g. كلمة definitely ركز على صوت f فيها. If pronunciation is clear say so plainly.","tip":"one short English tip"}}"""
+Reply ONLY JSON: {{"transcript":"what he actually said","score":0,"fix_ar":"simple Arabic, 1-2 sentences: name the EXACT word, how he said it, and the CORRECT pronunciation in CAPS-stress transliteration (e.g. definitely = DEF-uh-nut-lee), e.g. كلمة definitely ركز على صوت f فيها. If pronunciation is clear say so plainly.","tip":"one short English tip"}}"""
     try:
         d = parse_json_loose(gemini_text([
             {"inlineData":{"mimeType":"audio/ogg","data":base64.b64encode(audio).decode()}},
@@ -865,21 +878,34 @@ def handle_pending_repeat(s, cid, msg, text):
         # he ignored it and moved on in text: remind once, then let it go
         if pr.get("reminders", 0) < 1 and text and not text.startswith("/"):
             pr["reminders"] = pr.get("reminders", 0) + 1; save_state(s)
-            send_text(cid, f"🔁 قبل ما نكمل، كرر الجملة الصح فويس مرة واحدة:\n\"{pr['sentence']}\"")
+            send_text(cid, f"🔁 قبل ما نكمل، كرر دي فويس مرة واحدة:\n\"{pr['sentence']}\"")
             return True
         s["pending_repeat"] = None; save_state(s); return False
     said = transcribe(download_voice(msg["voice"]["file_id"])).strip()
     if not said:
-        send_text(cid, "ما سمعتك كويس، كرر الجملة فويس تاني."); return True
-    overlap = word_overlap(said, pr["sentence"])
-    if overlap >= 0.7 or pr.get("reminders", 0) >= 1:
-        resume = pr.get("resume", "")
+        send_text(cid, "ما سمعتك كويس، كرر فويس تاني."); return True
+    # v13 STRICT check: actually compare his repeat to the target.
+    # A different sentence is NEVER accepted as a correct repeat.
+    if pr.get("kind") == "pronunciation":
+        _tw=_norm_words(pr["sentence"])
+        matched = bool(_tw) and all(w in _norm_words(said) for w in _tw)
+    else:
+        matched = word_overlap(said, pr["sentence"]) >= 0.7
+    resume = pr.get("resume", "")
+    if matched:
         s["pending_repeat"] = None; save_state(s)
         send_text(cid, "✅ كدا اترسخت. نكمل محادثتنا." + (f"\n💬 {resume}" if resume else ""))
         if resume: send_tts(cid, resume)
         return True
+    if pr.get("reminders", 0) >= 1:
+        # second mismatch: move on WITHOUT claiming he got it right
+        s["pending_repeat"] = None; save_state(s)
+        send_text(cid, f"تمام، دي مختلفة عن المطلوب. الصح كان:\n\"{pr['sentence']}\"\nنكمل محادثتنا."
+                  + (f"\n💬 {resume}" if resume else ""))
+        if resume: send_tts(cid, resume)
+        return True
     pr["reminders"] = pr.get("reminders", 0) + 1; save_state(s)
-    send_text(cid, f"قريب. اسمعها في راسك وكررها زي ما هي فويس:\n\"{pr['sentence']}\"")
+    send_text(cid, f"دي جملة مختلفة. كرر دي زي ما هي فويس:\n\"{pr['sentence']}\"")
     send_tts(cid, pr["sentence"])
     return True
 
@@ -911,7 +937,7 @@ def handle_inner(s,msg):
     if s["owner_chat_id"] is None:
         s["owner_chat_id"]=cid; save_state(s)
         core,secondary,topic=today_plan(s)
-        send_text(cid,f"أهلاً محمد، أنا أستاذك v12.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
+        send_text(cid,f"أهلاً محمد، أنا أستاذك v13.\nمحور اليوم: {core}\nالجانبي: {secondary}\nالموضوع: {topic}\n\n{HELP}")
         return
     if cid!=s["owner_chat_id"]: return
     text=(msg.get("text") or "").strip()
@@ -1084,7 +1110,17 @@ def handle_inner(s,msg):
         if reply["correction_ar"]: lines.append(f"💡 الشرح:\n{reply['correction_ar']}")
     else:
         if has_pron:
-            lines.append(f"🎙 أخطاء النطق:\nكلمة \"{pron.get('word','')}\" — {pron.get('fix_ar','')}")
+            _w=str(pron.get('word','')).strip()
+            _correct=str(pron.get('correct_pron','')).strip() or pron_guide(_w)
+            if _w and _correct.lower().startswith(_w.lower()+" ="):
+                _correct=_correct[len(_w)+3:].strip()
+            _said_as=str(pron.get('said_as','')).strip()
+            _fix=str(pron.get('fix_ar','')).strip()
+            _pl=["🎙 أخطاء النطق:"] + ([f"كلمة \"{_w}\""] if _w else [])
+            if _said_as: _pl.append(f"إنت قلتها: {_said_as}")
+            if _correct: _pl.append(f"✅ النطق الصح: {_w} = {_correct}")
+            if _fix and (not _correct or _correct not in _fix): _pl.append(f"💡 {_fix}")
+            lines.append("\n".join(_pl))
         elif reply.get("input_mode")=="voice":
             lines.append("🎙 النطق: كويس، ما في خطأ نطق واضح.")
         if has_gram:
@@ -1097,13 +1133,24 @@ def handle_inner(s,msg):
     if isinstance(nw,dict) and nw.get("word"):
         lines.append(f"📚 كلمة جديدة: {nw['word']} = {nw.get('meaning_ar','')}\n{nw.get('example','')}")
     lines.append(f"💬 ردي:\n{spoken}")
-    repeat_sentence=""
-    if has_gram: repeat_sentence=reply["corrected_sentence"]
-    elif has_pron: repeat_sentence=user_text
+    # v13: grammar error -> repeat corrected sentence (wording changed).
+    # Pronunciation-only -> repeat just the WORD with correct sound, never
+    # demand the same full sentence he already said correctly in words.
+    repeat_sentence=""; repeat_kind="grammar"
+    if has_gram and _norm_words(reply["corrected_sentence"])!=_norm_words(user_text):
+        repeat_sentence=reply["corrected_sentence"]
+    elif has_pron and str(pron.get('word','')).strip():
+        repeat_sentence=str(pron['word']).strip(); repeat_kind="pronunciation"
     if repeat_sentence:
-        s["pending_repeat"]={"sentence":repeat_sentence,"reminders":0,"resume":spoken}
+        s["pending_repeat"]={"sentence":repeat_sentence,"kind":repeat_kind,
+                             "reminders":0,"resume":spoken}
         save_state(s)
-        lines.append(f"🔁 كرر الجملة الصح فويس مرة واحدة قبل ما نكمل:\n\"{repeat_sentence}\"")
+        if repeat_kind=="pronunciation":
+            _cp=str(pron.get('correct_pron','')).strip() or pron_guide(repeat_sentence)
+            lines.append(f"🔁 كرر الكلمة دي فويس مرة واحدة بالنطق الصح"
+                         + (f" ({_cp})" if _cp else "") + f":\n\"{repeat_sentence}\"")
+        else:
+            lines.append(f"🔁 كرر الجملة الصح فويس مرة واحدة قبل ما نكمل:\n\"{repeat_sentence}\"")
     send_text(cid,"\n\n".join(lines))  # text first, voice after
     if reply.get("text_only"): return
     jobs=[(spoken,VOICE_EN)]
@@ -1163,7 +1210,7 @@ def main():
     print(f"[v12 migration] fake errors removed: {removed}", flush=True)
     register_commands()
     threading.Thread(target=timer_thread,args=(s,),daemon=True).start()
-    print(f"Voice tutor v12 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
+    print(f"Voice tutor v13 running. EN={VOICE_EN} AR={VOICE_AR} model={GEMINI_MODEL}")
     offset=None
     while True:
         try:
